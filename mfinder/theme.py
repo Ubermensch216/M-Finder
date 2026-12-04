@@ -97,18 +97,13 @@ def apply(root: tk.Misc, name: str) -> str:
         style.configure("TSpinbox", fieldbackground=c["entry_bg"], foreground=c["fg"], arrowcolor=c["fg"])
         style.configure("TButton", background=c["button"], foreground=c["fg"])
         style.map("TButton", background=[("active", c["sel"])])
-        style.configure("TCheckbutton", indicatorbackground=c["entry_bg"], indicatorforeground=c["fg"])
-        style.map("TCheckbutton",
-                  background=[("active", c["sel"]), ("focus", c["sel"])],
-                  foreground=[("disabled", c["dim"]), ("active", c["fg"]), ("focus", c["fg"])],
-                  indicatorbackground=[("pressed", c["sel"]), ("disabled", c["window"])],
-                  indicatorforeground=[("disabled", c["dim"])])
-        style.configure("TRadiobutton", indicatorbackground=c["entry_bg"], indicatorforeground=c["fg"])
-        style.map("TRadiobutton",
-                  background=[("active", c["sel"]), ("focus", c["sel"])],
-                  foreground=[("disabled", c["dim"]), ("active", c["fg"]), ("focus", c["fg"])],
-                  indicatorbackground=[("pressed", c["sel"]), ("disabled", c["window"])],
-                  indicatorforeground=[("disabled", c["dim"])])
+        for cls in ("TCheckbutton", "TRadiobutton"):
+            style.configure(cls, indicatorbackground=c["entry_bg"], indicatorforeground=c["fg"])
+            style.map(cls,
+                      background=[("active", c["sel"]), ("focus", c["sel"])],
+                      foreground=[("disabled", c["dim"]), ("active", c["fg"]), ("focus", c["fg"])],
+                      indicatorbackground=[("pressed", c["sel"]), ("disabled", c["window"])],
+                      indicatorforeground=[("disabled", c["dim"])])
         style.configure("TNotebook", background=c["window"])
         style.configure("TNotebook.Tab", background=c["button"], foreground=c["fg"], padding=(8, 3))
         style.map("TNotebook.Tab", background=[("selected", c["window"])])

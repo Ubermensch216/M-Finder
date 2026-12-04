@@ -8,11 +8,9 @@ and callers fall back to :mod:`scanner` on ``PermissionError``.
 from __future__ import annotations
 
 import ctypes
-import os
 import struct
 import sys
 import threading
-import time
 from ctypes import wintypes
 from typing import Callable, Iterator, Optional
 

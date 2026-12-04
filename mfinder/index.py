@@ -20,6 +20,11 @@ class DatabaseError(Exception):
     pass
 
 
+def _lower_shared(name: str) -> str:
+    low = name.lower()
+    return name if low == name else low
+
+
 class Index:
     """All entries live in parallel arrays; an entry id is its position.
 
@@ -135,7 +140,7 @@ class Index:
     ) -> int:
         i = len(self.names)
         self.names.append(name)
-        self.lower.append(name.lower())
+        self.lower.append(_lower_shared(name))
         self.parent.append(parent)
         self.attrs.append(attrs)
         self.size.append(size)
@@ -157,7 +162,7 @@ class Index:
                 if d and d.get(self.lower[i]) == i:
                     del d[self.lower[i]]
             self.names[i] = name
-            self.lower[i] = name.lower()
+            self.lower[i] = _lower_shared(name)
             self.parent[i] = parent
             if self._children is not None and parent >= 0:
                 self._children.setdefault(parent, {})[self.lower[i]] = i
@@ -552,7 +557,7 @@ class Index:
 
             idx = cls()
             idx.names = names
-            idx.lower = [n.lower() for n in names]
+            idx.lower = [_lower_shared(n) for n in names]
             idx.parent = take("i")
             idx.attrs = take("I")
             idx.size = take("q")

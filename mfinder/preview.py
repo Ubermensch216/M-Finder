@@ -299,13 +299,13 @@ def _hwp_records(data: bytes):
     while pos + 4 <= n:
         (hdr,) = struct.unpack_from("<I", data, pos)
         pos += 4
-        tag, size = hdr & 0x3FF, hdr >> 20
+        tag, level, size = hdr & 0x3FF, (hdr >> 10) & 0x3FF, hdr >> 20
         if size == 0xFFF:
             if pos + 4 > n:
                 return
             (size,) = struct.unpack_from("<I", data, pos)
             pos += 4
-        yield tag, data[pos : pos + size]
+        yield tag, level, data[pos : pos + size]
         pos += size
 
 
@@ -334,7 +334,7 @@ def _hwp(path: str) -> Preview:
         raw = ole.read(ole.find("BodyText", name))  # type: ignore[arg-type]
         if compressed:
             raw = _inflate(raw)
-        for tag, rec in _hwp_records(raw):
+        for tag, _lvl, rec in _hwp_records(raw):
             if tag == 67:  # HWPTAG_PARA_TEXT (HWPTAG_BEGIN 16 + 51)
                 t = _hwp_para_text(rec)
                 paras.append(t if t.endswith("\n") else t + "\n")

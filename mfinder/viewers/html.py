@@ -8,7 +8,7 @@ from html.parser import HTMLParser
 
 from .. import preview
 from . import common as C
-from .model import Cell, Doc, Image, Para, Run, Table
+from .model import Cell, Doc, Para, Run, Table
 
 MAX_BYTES = 4 << 20
 HEADING_SIZE = {1: 20.0, 2: 16.0, 3: 13.0, 4: 11.5, 5: 10.0, 6: 9.0}

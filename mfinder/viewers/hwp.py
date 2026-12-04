@@ -31,25 +31,10 @@ class _Node:
         self.tag, self.level, self.data, self.kids = tag, level, data, []
 
 
-def _records(data: bytes):
-    pos, n = 0, len(data)
-    while pos + 4 <= n:
-        (hdr,) = struct.unpack_from("<I", data, pos)
-        pos += 4
-        tag, level, size = hdr & 0x3FF, (hdr >> 10) & 0x3FF, hdr >> 20
-        if size == 0xFFF:
-            if pos + 4 > n:
-                return
-            (size,) = struct.unpack_from("<I", data, pos)
-            pos += 4
-        yield tag, level, data[pos : pos + size]
-        pos += size
-
-
 def _tree(data: bytes) -> list[_Node]:
     roots: list[_Node] = []
     stack: list[_Node] = []
-    for tag, level, rec in _records(data):
+    for tag, level, rec in P._hwp_records(data):
         node = _Node(tag, level, rec)
         while stack and stack[-1].level >= level:
             stack.pop()
@@ -84,7 +69,7 @@ class _DocInfo:
         self.bins: list[tuple[int, str, int]] = []  # (storage id, ext, attr)
         faces: list[str] = []
         counts: list[int] = []
-        for tag, _lvl, d in _records(data):
+        for tag, _lvl, d in P._hwp_records(data):
             try:
                 if tag == TAG_ID_MAPPINGS:
                     counts = list(struct.unpack_from(f"<{min(len(d) // 4, 18)}I", d, 0))

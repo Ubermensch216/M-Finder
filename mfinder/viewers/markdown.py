@@ -6,7 +6,7 @@ import os
 import re
 
 from . import common as C
-from .model import Cell, Doc, Image, Para, Run, Table
+from .model import Cell, Doc, Para, Run, Table
 
 MAX_BYTES = 4 << 20
 HEADING_SIZE = {1: 2.0, 2: 1.6, 3: 1.3, 4: 1.15, 5: 1.0, 6: 0.9}

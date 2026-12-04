@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import queue
-import sys
 import threading
 import time
 import tkinter as tk
@@ -13,10 +12,8 @@ from tkinter import font as tkfont
 
 from . import __version__, filelist, i18n, query, theme, winshell
 from .engine import Engine, is_admin
-from .etp import EtpService
 from .fmt import format_size, format_time, split_ext
 from .gui_dialogs import OptionsDialog, SyntaxHelpDialog, ask_text, organize_bookmarks, organize_filters
-from .httpserver import HttpService
 from .i18n import _
 from .index import FILE_ATTRIBUTE_DIRECTORY
 from .preview_pane import PreviewPane
@@ -1142,7 +1139,8 @@ class Controller:
         self.q: queue.Queue = queue.Queue()
         self.engine.on_status = lambda t: self.q.put(("status", t))
         self.windows: list[SearchWindow] = []
-        self.http, self.etp = HttpService(self.engine), EtpService(self.engine)
+        self.http = None
+        self.etp = None
         self.http_var = tk.BooleanVar(master=self.root, value=False)
         self.etp_var = tk.BooleanVar(master=self.root, value=False)
         self.tray = None
@@ -1226,9 +1224,9 @@ class Controller:
             self.tray = None
         elif self.tray is not None:
             self.tray.set_hotkey(s.global_hotkey)
-        if self.http.running:
+        if self.http and self.http.running:
             self.toggle_http(force=True, restart=True)
-        if self.etp.running:
+        if self.etp and self.etp.running:
             self.toggle_etp(force=True, restart=True)
         self.engine.start_monitors()
 
@@ -1346,8 +1344,10 @@ class Controller:
             self.tray.stop()
         if self.ipc:
             self.ipc.stop()
-        self.http.stop()
-        self.etp.stop()
+        if self.http:
+            self.http.stop()
+        if self.etp:
+            self.etp.stop()
         self.engine.shutdown()
         self.root.destroy()
 
@@ -1402,9 +1402,17 @@ class Controller:
         var.set(service.running)
 
     def toggle_http(self, force: bool = False, restart: bool = False) -> None:
+        if self.http is None:
+            from .httpserver import HttpService
+
+            self.http = HttpService(self.engine)
         self._set_server(self.http, self.http_var, "HTTP Server", force, restart)
 
     def toggle_etp(self, force: bool = False, restart: bool = False) -> None:
+        if self.etp is None:
+            from .etp import EtpService
+
+            self.etp = EtpService(self.engine)
         self._set_server(self.etp, self.etp_var, "ETP/FTP Server", force, restart)
 
     def restart_as_admin(self) -> None:

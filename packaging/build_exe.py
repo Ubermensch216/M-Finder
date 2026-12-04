@@ -27,8 +27,13 @@ from mfinder.tray import make_icon_png  # noqa: E402
 HEAVY = [
     "numpy", "scipy", "pandas", "llvmlite", "numba", "PIL", "cryptography", "lxml", "matplotlib", "IPython",
     "sympy", "cv2", "torch", "tensorflow", "uharfbuzz", "pytest", "jedi", "docutils", "sphinx",
-    "fontTools", "brotli", "zopfli", "ssl", "_ssl", "asyncio", "_asyncio", "_overlapped",
+    "fontTools", "brotli", "zopfli", "ssl", "_ssl", "_hashlib", "asyncio", "_asyncio", "_overlapped",
     "multiprocessing", "_multiprocessing", "sqlite3", "_sqlite3", "xmlrpc",
+    "decimal", "_decimal", "_pydecimal", "fractions", "statistics",
+    "lzma", "_lzma", "bz2", "_bz2", "tarfile", "ftplib",
+    "pdb", "doctest", "difflib", "pprint", "cProfile", "profile", "pstats", "timeit", "trace", "tracemalloc",
+    "venv", "ensurepip", "idlelib", "turtle", "turtledemo", "dbm", "imaplib", "poplib", "smtplib", "telnetlib",
+    "wsgiref", "zoneinfo",
     # pymupdf 2.x ships an optional ML layout analyser (~45 MB of ONNX models); M-Finder only renders pages / extracts text.
     "pymupdf.layout", "pymupdf4llm", "onnxruntime", "networkx", "psutil", "yaml", "tabulate", "flatbuffers", "google",
 ]
@@ -95,11 +100,12 @@ a = Analysis(
     runtime_hooks=[],
     excludes={excludes!r},
     noarchive=False,
-    optimize=0,
+    optimize=2,
 )
 
 _DROP_DATA_PREFIXES = (
     'pymupdf/layout/',
+    'pymupdf/mupdf-devel/',
     '_tcl_data/tzdata/',
     '_tcl_data/msgs/',
     '_tk_data/msgs/',
@@ -120,8 +126,12 @@ def _keep_data(item):
 
 a.datas = [x for x in a.datas if _keep_data(x)]
 
-_DROP_BINS = {{'libssl-3.dll', 'sqlite3.dll'}}
-a.binaries = [x for x in a.binaries if x[0].replace('\\\\', '/').rsplit('/', 1)[-1].lower() not in _DROP_BINS]
+_DROP_BINS = {{'libssl-3.dll', 'libcrypto-3.dll', 'sqlite3.dll'}}
+a.binaries = [
+    x for x in a.binaries
+    if not x[0].replace('\\\\', '/').startswith('pymupdf/mupdf-devel/')
+    and x[0].replace('\\\\', '/').rsplit('/', 1)[-1].lower() not in _DROP_BINS
+]
 
 pyz = PYZ(a.pure)
 """

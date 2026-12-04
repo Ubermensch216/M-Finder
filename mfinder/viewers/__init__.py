@@ -6,6 +6,7 @@ the Tk widgets in :mod:`mfinder.viewers.widgets` then display it.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import zipfile
 from dataclasses import dataclass
@@ -13,12 +14,7 @@ from typing import Any
 
 from .. import preview
 
-try:
-    import pymupdf  # type: ignore  # noqa: F401
-
-    HAVE_PDF = True
-except Exception:  # pragma: no cover - depends on the environment
-    HAVE_PDF = False
+HAVE_PDF = importlib.util.find_spec("pymupdf") is not None
 
 #: extensions that get a dedicated, formatted viewer
 RICH_EXTS = {".hwpx": "HWPX", ".hwp": "HWP", ".docx": "Word", ".xlsx": "Excel", ".pdf": "PDF",

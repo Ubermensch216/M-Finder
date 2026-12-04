@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import bisect
 import collections
+import importlib.util
 import os
 import queue
 import re
@@ -28,10 +29,20 @@ from . import common as C
 from . import model as M
 from .xlsx import col_name as _col_name
 
-try:  # optional: PDF pages and picture conversion/scaling
-    import pymupdf  # type: ignore
-except Exception:  # pragma: no cover - depends on the environment
-    pymupdf = None
+_PYMUPDF = ...  # sentinel: loaded lazily on first PDF / image / HWP preview
+
+
+def _pymupdf():
+    global _PYMUPDF
+    if _PYMUPDF is ...:
+        try:  # optional: PDF pages and picture conversion/scaling
+            import pymupdf  # type: ignore
+
+            _PYMUPDF = pymupdf
+        except Exception:  # pragma: no cover - depends on the environment
+            _PYMUPDF = None
+    return _PYMUPDF
+
 
 PX = 96 / 72
 PAPER, INK = "#ffffff", "#000000"
@@ -44,7 +55,9 @@ MAX_CELL_WIDGETS = 1800
 
 
 def have_pymupdf() -> bool:
-    return pymupdf is not None
+    if _PYMUPDF is not ...:
+        return _PYMUPDF is not None
+    return importlib.util.find_spec("pymupdf") is not None
 
 
 # ---- images ---------------------------------------------------------------------------
@@ -58,11 +71,12 @@ def make_photo(img: M.Image, max_w: int, zoom: float):
         tw, th = img.width * PX * zoom, img.height * PX * zoom
     png = None
     pw = ph = 0
-    if pymupdf is not None:
+    mupdf = _pymupdf()
+    if mupdf is not None:
         try:
-            pix = pymupdf.Pixmap(data)
+            pix = mupdf.Pixmap(data)
             if pix.colorspace is not None and pix.colorspace.n > 3:
-                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+                pix = mupdf.Pixmap(mupdf.csRGB, pix)
             ow, oh = pix.width, pix.height
             if tw is None:
                 tw, th = ow * zoom, oh * zoom
@@ -70,7 +84,7 @@ def make_photo(img: M.Image, max_w: int, zoom: float):
                 th, tw = th * max_w / tw, float(max_w)
             tw, th = max(1, int(tw)), max(1, int(th))
             if (tw, th) != (ow, oh):
-                pix = pymupdf.Pixmap(pix, tw, th)
+                pix = mupdf.Pixmap(pix, tw, th)
             png = pix.tobytes("png")
             pw, ph = pix.width, pix.height
         except Exception:
@@ -1165,7 +1179,8 @@ class PdfView(_View):
                     self.data = fh.read()
         except OSError:
             self.data = None
-        self.doc = pymupdf.open(stream=self.data, filetype="pdf") if self.data is not None else pymupdf.open(path)
+        mupdf = _pymupdf()
+        self.doc = mupdf.open(stream=self.data, filetype="pdf") if self.data is not None else mupdf.open(path)
         if self.doc.needs_pass:
             self.doc.close()
             self.doc = None
@@ -1217,13 +1232,8 @@ class PdfView(_View):
             self.canvas.yview_moveto(fy)
             self._schedule()
 
-    def _photo(self, i: int):
-        hit = self.cache.get(i)
-        if hit is not None and abs(hit[0] - self.scale) < 1e-6:
-            self.cache.move_to_end(i)
-            return hit[1]
-        page = self.doc.load_page(i)
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(self.scale, self.scale), alpha=False)
+    def _render_page_photo(self, i: int, page):
+        pix = page.get_pixmap(matrix=_pymupdf().Matrix(self.scale, self.scale), alpha=False)
         try:
             ph = tk.PhotoImage(data=pix.tobytes("ppm"), format="PPM")
         except tk.TclError:
@@ -1232,6 +1242,13 @@ class PdfView(_View):
         while len(self.cache) > 8:
             self.cache.popitem(last=False)
         return ph
+
+    def _photo(self, i: int):
+        hit = self.cache.get(i)
+        if hit is not None and abs(hit[0] - self.scale) < 1e-6:
+            self.cache.move_to_end(i)
+            return hit[1]
+        return self._render_page_photo(i, self.doc.load_page(i))
 
     def _redraw(self) -> None:
         self._job = None
@@ -1284,7 +1301,8 @@ class PdfView(_View):
         def work() -> None:
             out = []
             try:
-                d = pymupdf.open(stream=data, filetype="pdf") if data is not None else pymupdf.open(path)
+                mupdf = _pymupdf()
+                d = mupdf.open(stream=data, filetype="pdf") if data is not None else mupdf.open(path)
                 for i in range(npages):
                     page = d.load_page(i)
                     for t in terms:
@@ -1428,7 +1446,7 @@ class RhwpView(PdfView):
             return None
         try:
             with open(self.rdoc.page_file(i), "rb") as fh:  # read fully: no handle stays open on the cache file
-                d = pymupdf.open(stream=fh.read(), filetype="pdf")
+                d = _pymupdf().open(stream=fh.read(), filetype="pdf")
             pg = d.load_page(0)
         except Exception:
             self.failed.add(i)
@@ -1445,15 +1463,7 @@ class RhwpView(PdfView):
         page = self._open_page(i)
         if page is None:
             raise LookupError(i)
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(self.scale, self.scale), alpha=False)
-        try:
-            ph = tk.PhotoImage(data=pix.tobytes("ppm"), format="PPM")
-        except tk.TclError:
-            ph = tk.PhotoImage(data=base64.b64encode(pix.tobytes("png")))
-        self.cache[i] = (self.scale, ph)
-        while len(self.cache) > 8:
-            self.cache.popitem(last=False)
-        return ph
+        return self._render_page_photo(i, page)
 
     def _placeholder(self, c, i: int, x: float, y: float, w: float, h: float) -> None:
         c.create_rectangle(x, y, x + w, y + h, fill="#ffffff", outline="")

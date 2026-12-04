@@ -25,7 +25,7 @@ from ctypes import wintypes
 from typing import Iterator, Optional
 
 from . import ntfs, winshell
-from .ipc import PipeClient, PipeError, PipeServer, RemoteError, T_BIN, T_END, current_user_sid, sddl_for
+from .ipc import PipeClient, PipeError, PipeServer, T_BIN, T_END, current_user_sid, sddl_for
 
 SERVICE_NAME = "MFinderSvc"
 DISPLAY_NAME = "M-Finder"
