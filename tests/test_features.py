@@ -450,6 +450,9 @@ class UiSupportTests(unittest.TestCase):
             os.environ["APPDATA"] = d
             try:
                 s = Settings()
+                self.assertTrue(s.exclude_hidden)
+                self.assertTrue(s.exclude_system)
+                self.assertTrue(s.run_on_startup)
                 s.bookmarks = [{"name": "pics", "search": "cat"}]
                 s.filters.append({"name": "Mine", "search": "ext:xyz", "case": False, "ww": False, "path": False, "regex": False})
                 s.theme, s.language, s.global_hotkey = "dark", "ko", "ctrl+alt+f"

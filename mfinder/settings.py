@@ -33,8 +33,8 @@ class Settings:
     monitor: bool = True
     monitor_folders: bool = True  # ReadDirectoryChangesW for non-NTFS / folder indexes
     folder_sizes: bool = True
-    exclude_hidden: bool = False
-    exclude_system: bool = False
+    exclude_hidden: bool = True
+    exclude_system: bool = True
     exclude_folders: list[str] = field(default_factory=list)
     exclude_patterns: list[str] = field(default_factory=list)
     db_path: str = ""
@@ -70,7 +70,7 @@ class Settings:
     run_in_background: bool = False  # closing the window hides it to the tray
     start_minimized: bool = False
     global_hotkey: str = ""  # e.g. "ctrl+alt+f"
-    run_on_startup: bool = False
+    run_on_startup: bool = True
     single_instance: bool = True
     # servers
     ipc_enabled: bool = True

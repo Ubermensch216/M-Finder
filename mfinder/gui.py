@@ -1130,6 +1130,7 @@ class Controller:
         # Headless: no window at start and closing the last one keeps running; the index is served over IPC
         # to another program (M-Dir), which ends this process with the "quit" request.
         self.headless = headless
+        self._minimized = minimized and not headless
         i18n.init(settings.language)
         self.root = tk.Tk()
         self.root.withdraw()
@@ -1199,7 +1200,7 @@ class Controller:
 
     def _start_tray(self) -> None:
         s = self.settings
-        if not s.tray_icon or os.name != "nt":
+        if not (s.tray_icon or self._minimized) or os.name != "nt":
             return
         from .tray import Tray
 
@@ -1414,6 +1415,11 @@ class Controller:
 def run(
     settings: Settings, query_text: str = "", minimized: bool = False, new_instance: bool = False, headless: bool = False
 ) -> int:
+    if os.name == "nt" and not headless and settings.run_on_startup:
+        try:
+            winshell.set_run_on_startup(True)
+        except OSError:
+            pass
     if os.name == "nt" and settings.single_instance and not new_instance:
         from . import queryipc
 
