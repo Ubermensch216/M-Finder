@@ -299,7 +299,10 @@ proc _mf_draw {c fnt fg rowh w x_path x_size x_mtime x_ext rows} {
         dir_fit = self._dir_fit_cache
         if len(dir_fit) > 32768:
             dir_fit.clear()
-        focus = c.focus_get() is c
+        try:
+            focus = c.focus_get() is c
+        except (KeyError, tk.TclError):
+            focus = False
         rowh = self.rowh
         nvis = h // rowh + 1
         sel = self.sel
@@ -931,7 +934,10 @@ class SearchWindow(tk.Toplevel):
         self._clip("\r\n".join(idx.parent_path(i) for i in self.list.selected_ids()))
 
     def _copy_shortcut(self) -> None:
-        f = self.focus_get()
+        try:
+            f = self.focus_get()
+        except (KeyError, tk.TclError):
+            f = None
         if f is self.entry:
             self.entry.event_generate("<<Copy>>")
         elif f is not None and str(f).startswith(str(self.preview)) and isinstance(f, tk.Text) and f.tag_ranges("sel"):
@@ -1227,28 +1233,33 @@ class Controller:
 
     def _poll(self) -> None:
         try:
-            while True:
-                msg = self.q.get_nowait()
-                kind = msg[0]
-                if kind == "ready":
-                    self._startup_done = True
-                    for w in list(self.windows):
-                        w.run_search()
-                elif kind == "show":
-                    self.show(msg[1])
-                elif kind == "tray":
-                    self._tray_event(msg[1])
-                elif kind == "quit":
-                    self.quit()
-                    return
-        except queue.Empty:
-            pass
-        for w in list(self.windows):
-            w.poll()
-        if not self._quitting:
-            self._poll_id = self.root.after(100 if self._startup_done else 20, self._poll)
-        else:
-            self._poll_id = None
+            try:
+                while True:
+                    msg = self.q.get_nowait()
+                    kind = msg[0]
+                    if kind == "ready":
+                        self._startup_done = True
+                        for w in list(self.windows):
+                            w.run_search()
+                    elif kind == "show":
+                        self.show(msg[1])
+                    elif kind == "tray":
+                        self._tray_event(msg[1])
+                    elif kind == "quit":
+                        self.quit()
+                        return
+            except queue.Empty:
+                pass
+            for w in list(self.windows):
+                w.poll()
+        finally:
+            if not self._quitting:
+                try:
+                    self._poll_id = self.root.after(100 if self._startup_done else 20, self._poll)
+                except tk.TclError:
+                    self._poll_id = None
+            else:
+                self._poll_id = None
 
     def _tray_event(self, ev: str) -> None:
         if ev in ("show", "hotkey"):

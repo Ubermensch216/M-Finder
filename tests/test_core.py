@@ -422,6 +422,21 @@ class GuiSmoke(unittest.TestCase):
                 app.var.set("^(")
                 self.assertTrue(self.pump(ctl, lambda: bool(app.error)))
                 self.assertIn("정규", app.lbl_left.cget("text") or "정규") if False else None
+                # combobox popdown focus must not break VirtualList.redraw or kill Controller._poll
+                tk_errors = []
+                ctl.root.report_callback_exception = lambda exc, val, tb: tk_errors.append((exc, val))
+                app.cb_filter.current(3)  # Document
+                app._filter_changed()
+                self.assertTrue(self.pump(ctl, lambda: len(app.list.ids) > 0))
+                ctl.root.tk.call("ttk::combobox::Post", str(app.cb_filter))
+                app.var.set("report")
+                self.assertTrue(self.pump(ctl, lambda: sorted(ctl.engine.index.names[i] for i in app.list.ids) == ["Report Final.docx", "report draft.txt"]))
+                ctl.root.tk.call("ttk::combobox::Unpost", str(app.cb_filter))
+                self.assertEqual(tk_errors, [])
+                app.cb_filter.current(0)  # All
+                app._filter_changed()
+                app.var.set("cat")
+                self.assertTrue(self.pump(ctl, lambda: len(app.list.ids) == 2))
                 app.entry.focus_force()
                 app.entry.event_generate("<Escape>")
                 ctl.root.update_idletasks()
