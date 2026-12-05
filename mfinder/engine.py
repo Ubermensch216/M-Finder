@@ -10,6 +10,7 @@ from typing import Callable, Optional
 
 from . import filelist, mftparse, ntfs, query
 from .index import DatabaseError, Index
+from .runhistory import RunHistory
 from .scanner import Excludes, scan_folder
 from .settings import Settings
 from .watcher import FolderWatcher
@@ -51,6 +52,8 @@ class Engine:
         self._last_save_rev = -1
         self._last_save_meta_rev = -1
         self.on_status: Optional[Callable[[str], None]] = None
+        self.run_history = RunHistory(os.path.join(os.path.dirname(os.path.abspath(settings.database_file)), "run_history.json"))
+        self.temp_omissions: set[str] = set()
 
     # ---- helpers ---------------------------------------------------------
 
@@ -293,6 +296,34 @@ class Engine:
         s = self.settings
         return query.Flags(case=s.match_case, ww=s.match_whole_word, path=s.match_path, regex=s.regex)
 
+    def record_run(self, full_path: str) -> int:
+        if not self.settings.run_history_enabled:
+            return 0
+        cnt = self.run_history.record(full_path)
+        self.index.touch_meta()
+        return cnt
+
+    def omit_paths(self, paths: list[str]) -> None:
+        for p in paths:
+            norm = p.replace("/", "\\").rstrip("\\").lower()
+            if norm:
+                self.temp_omissions.add(norm)
+        self.index.touch_meta()
+
+    def clear_omissions(self) -> None:
+        if self.temp_omissions:
+            self.temp_omissions.clear()
+            self.index.touch_meta()
+
+    def _is_omitted(self, idx: Index, i: int) -> bool:
+        full = idx.full_path(i).rstrip("\\").lower()
+        if full in self.temp_omissions:
+            return True
+        for om in self.temp_omissions:
+            if full.startswith(om + "\\"):
+                return True
+        return False
+
     def search(
         self,
         text: str,
@@ -301,6 +332,7 @@ class Engine:
         cancel: Optional[threading.Event] = None,
         flags: Optional[query.Flags] = None,
         filter_name: Optional[str] = None,
+        folder_scope: Optional[tuple[str, bool]] = None,
     ) -> Optional[list[int]]:
         s = self.settings
         ftext, fflags = "", None
@@ -309,12 +341,20 @@ class Engine:
         if f and f.get("search"):
             ftext = f["search"]
             fflags = query.Flags(case=f.get("case", False), ww=f.get("ww", False), path=f.get("path", False), regex=f.get("regex", False))
+        if folder_scope and folder_scope[0]:
+            fp, subf = folder_scope
+            scope_expr = f'subfolders:"{fp}"' if subf else f'parent:"{fp}"'
+            ftext = f"<{ftext}> {scope_expr}" if ftext else scope_expr
         idx = self.index
         skey = sort_key or s.sort_key
         asc = s.sort_ascending if ascending is None else ascending
-        ids = query.search(idx, text, flags or self.flags(), cancel, ftext, fflags, s.content_max_mb << 20)
+        rh = self.run_history if s.run_history_enabled else None
+        macros = s.custom_macros()
+        ids = query.search(idx, text, flags or self.flags(), cancel, ftext, fflags, s.content_max_mb << 20, rh, macros)
         if ids is None:
             return None
-        if skey == "name" and asc and idx.sorted_by_name and idx._sorted_rev == idx.rev:
+        if self.temp_omissions:
+            ids = [i for i in ids if not self._is_omitted(idx, i)]
+        if skey == "name" and asc and idx.sorted_by_name and idx._sorted_rev == idx.rev and not self.temp_omissions:
             return ids
-        return query.sort_results(idx, ids, skey, asc, cancel)
+        return query.sort_results(idx, ids, skey, asc, cancel, rh)

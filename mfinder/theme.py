@@ -8,12 +8,14 @@ from tkinter import ttk
 
 PALETTES = {
     "light": {
-        "bg": "#ffffff", "fg": "#000000", "sel": "#cce8ff", "sel_inactive": "#e5e5e5", "header_bg": "#f0f0f0",
+        "bg": "#ffffff", "alt_bg": "#f7f9fc", "hover_bg": "#eef5fd",
+        "fg": "#000000", "sel": "#cce8ff", "sel_inactive": "#e5e5e5", "header_bg": "#f0f0f0",
         "line": "#d0d0d0", "folder": "#e8b83c", "file": "#9db7d6", "dim": "#666666", "window": "#f0f0f0",
         "entry_bg": "#ffffff", "button": "#e1e1e1", "accent": "#0078d4",
     },
     "dark": {
-        "bg": "#1e1e1e", "fg": "#e6e6e6", "sel": "#264f78", "sel_inactive": "#37373d", "header_bg": "#2d2d30",
+        "bg": "#1e1e1e", "alt_bg": "#232326", "hover_bg": "#2a2d32",
+        "fg": "#e6e6e6", "sel": "#264f78", "sel_inactive": "#37373d", "header_bg": "#2d2d30",
         "line": "#3f3f46", "folder": "#d7a62e", "file": "#6c8fb8", "dim": "#9a9a9a", "window": "#252526",
         "entry_bg": "#2b2b2b", "button": "#3a3a3d", "accent": "#3794ff",
     },
@@ -107,6 +109,9 @@ def apply(root: tk.Misc, name: str) -> str:
         style.configure("TNotebook", background=c["window"])
         style.configure("TNotebook.Tab", background=c["button"], foreground=c["fg"], padding=(8, 3))
         style.map("TNotebook.Tab", background=[("selected", c["window"])])
+        style.configure("Treeview", background=c["bg"], fieldbackground=c["bg"], foreground=c["fg"], borderwidth=0)
+        style.map("Treeview", background=[("selected", c["sel"])], foreground=[("selected", c["fg"])])
+        style.configure("Treeview.Heading", background=c["header_bg"], foreground=c["fg"])
         style.configure("Vertical.TScrollbar", background=c["button"], arrowcolor=c["fg"])
         root.configure(bg=c["window"])
         for opt, val in (

@@ -67,6 +67,8 @@ class Index:
         self._live_count_rev = -1
         self._has_child: Optional[bytearray] = None
         self._has_child_rev = -1
+        self._child_counts: Optional[tuple[array, array]] = None
+        self._child_counts_rev = -1
         self._children: Optional[dict[int, dict[str, int]]] = None  # built on demand, then kept current
 
     # ---- basic access -------------------------------------------------
@@ -383,6 +385,25 @@ class Index:
                 self._has_child_rev = self.rev
             return self._has_child
 
+    def child_counts(self) -> tuple[array, array]:
+        """Return ``(file_counts, dir_counts)`` of direct live children per entry id."""
+        with self.lock:
+            if self._child_counts is None or self._child_counts_rev != self.rev:
+                n = len(self.names)
+                fc = array("I", [0]) * n
+                dc = array("I", [0]) * n
+                parent, alive, attrs = self.parent, self.alive, self.attrs
+                for i in range(n):
+                    p = parent[i]
+                    if p >= 0 and alive[i]:
+                        if attrs[i] & FILE_ATTRIBUTE_DIRECTORY:
+                            dc[p] += 1
+                        else:
+                            fc[p] += 1
+                self._child_counts = (fc, dc)
+                self._child_counts_rev = self.rev
+            return self._child_counts
+
     # ---- ordering & persistence ----------------------------------------
 
     def _sorted_order(self) -> tuple[list[int], int, int]:
@@ -427,6 +448,7 @@ class Index:
             self._frn_maps_ready = False
             self._children = None
             self._has_child = None
+            self._child_counts = None
             self._dir_paths.clear()
             self.sorted_by_name = True
             self.num_roots = num_roots

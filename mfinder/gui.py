@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import os
 import queue
 import threading
@@ -12,25 +14,136 @@ from tkinter import font as tkfont
 
 from . import __version__, filelist, i18n, query, theme, winshell
 from .engine import Engine, is_admin
-from .fmt import format_size, format_time, split_ext
-from .gui_dialogs import OptionsDialog, SyntaxHelpDialog, ask_text, organize_bookmarks, organize_filters
+from .fmt import format_attribs, format_size, format_time, split_ext
+from .gui_dialogs import (
+    AdvancedSearchDialog,
+    BatchRenameDialog,
+    OptionsDialog,
+    RunHistoryDialog,
+    StatisticsDialog,
+    SyntaxHelpDialog,
+    ask_text,
+    organize_bookmarks,
+    organize_filters,
+)
 from .i18n import _
 from .index import FILE_ATTRIBUTE_DIRECTORY
 from .preview_pane import PreviewPane
-from .settings import Settings, app_dir
+from .settings import DEFAULT_COLUMNS, DEFAULT_COLUMN_WIDTHS, Settings, app_dir
 from .theme import COLORS
+
+
+ALL_COLS = [
+    ("name", "Name", "w"),
+    ("path", "Path", "w"),
+    ("size", "Size", "e"),
+    ("mtime", "Date Modified", "w"),
+    ("ext", "File Type", "w"),
+    ("ctime", "Date Created", "w"),
+    ("atime", "Date Accessed", "w"),
+    ("attrib", "Attributes", "w"),
+    ("run_count", "Run Count", "e"),
+    ("path_len", "Path Length", "e"),
+]
+_COL_META = {k: (title, align) for k, title, align in ALL_COLS}
+
+
+class FolderSidebar(tk.Frame):
+    """Everything-style collapsible folder tree sidebar backed directly by the in-memory Index."""
+
+    def __init__(self, master, app: "SearchWindow") -> None:
+        super().__init__(master, bg=COLORS["window"])
+        self.app = app
+        s = app.ctl.settings
+        bar = tk.Frame(self, bg=COLORS["header_bg"])
+        bar.pack(fill="x")
+        tk.Label(bar, text=_("Folders"), bg=COLORS["header_bg"], fg=COLORS["fg"], anchor="w").pack(side="left", padx=6, pady=2)
+        self.v_subf = tk.BooleanVar(value=s.folders_sidebar_subfolders)
+        ttk.Checkbutton(bar, text=_("Subfolders"), variable=self.v_subf, command=self._subf_changed).pack(side="right", padx=4)
+
+        tf = ttk.Frame(self)
+        tf.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(tf, show="tree", selectmode="browse")
+        sb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        self._node_entry: dict[str, int] = {}
+        self._populated: set[str] = set()
+        self._last_index_key = (0, -1)
+        self.tree.bind("<<TreeviewOpen>>", self._on_open)
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+
+    def refresh_roots(self, force: bool = False) -> None:
+        idx = self.app.engine.index
+        key = (id(idx), len(idx.roots))
+        if not force and key == self._last_index_key:
+            return
+        self._last_index_key = key
+        self.tree.delete(*self.tree.get_children())
+        self._node_entry.clear()
+        self._populated.clear()
+        self.tree.insert("", "end", iid="__all__", text=_("All Folders"), open=True)
+        kids_map = idx.children_map()
+        for r in idx.roots:
+            rid = r.get("root_id", -1)
+            if 0 <= rid < len(idx) and idx.alive[rid]:
+                iid = f"e_{rid}"
+                self._node_entry[iid] = rid
+                node = self.tree.insert("", "end", iid=iid, text=r["path"], open=False)
+                if any(idx.is_dir(cid) for cid in kids_map.get(rid, {}).values()):
+                    self.tree.insert(node, "end", iid=f"dummy_{rid}", text="...")
+
+    def _on_open(self, _e=None) -> None:
+        sel = self.tree.focus()
+        if not sel or sel in self._populated or sel not in self._node_entry:
+            return
+        self._populated.add(sel)
+        dummy = f"dummy_{self._node_entry[sel]}"
+        if self.tree.exists(dummy):
+            self.tree.delete(dummy)
+        idx = self.app.engine.index
+        parent_id = self._node_entry[sel]
+        kids_map = idx.children_map()
+        subdirs = [cid for cid in kids_map.get(parent_id, {}).values() if idx.alive[cid] and idx.is_dir(cid)]
+        subdirs.sort(key=lambda cid: idx.lower[cid])
+        for cid in subdirs:
+            iid = f"e_{cid}"
+            if self.tree.exists(iid):
+                continue
+            self._node_entry[iid] = cid
+            node = self.tree.insert(sel, "end", iid=iid, text=idx.names[cid], open=False)
+            if any(idx.is_dir(gc) for gc in kids_map.get(cid, {}).values()):
+                self.tree.insert(node, "end", iid=f"dummy_{cid}", text="...")
+
+    def _on_select(self, _e=None) -> None:
+        sel = self.tree.selection()
+        if not sel or sel[0] == "__all__":
+            self.app.set_folder_scope(None)
+            return
+        iid = sel[0]
+        eid = self._node_entry.get(iid)
+        if eid is not None:
+            path = self.app.engine.index.full_path(eid).rstrip("\\")
+            self.app.set_folder_scope((path, self.v_subf.get()))
+
+    def _subf_changed(self) -> None:
+        self.app.ctl.settings.folders_sidebar_subfolders = self.v_subf.get()
+        self._on_select()
 
 
 class VirtualList(tk.Frame):
     """Canvas-drawn table that only renders the visible rows, so millions of results stay fast."""
 
-    COLS = [("name", "Name"), ("path", "Path"), ("size", "Size"), ("mtime", "Date Modified"), ("ext", "File Type")]
+    COLS = [(k, t) for k, t, _a in ALL_COLS]
 
     def __init__(self, master, app: "SearchWindow") -> None:
         super().__init__(master)
         self.app = app
         s = app.engine.settings
         self.font = tkfont.Font(family="Segoe UI", size=s.font_size)
+        self.bold_font = tkfont.Font(family="Segoe UI", size=s.font_size, weight="bold")
         self.rowh = self.font.metrics("linespace") + 4
         self._init_font_metrics()
         self.ids: list[int] = []
@@ -38,6 +151,7 @@ class VirtualList(tk.Frame):
         self.sel: set[int] = set()
         self.cursor = -1
         self.anchor = -1
+        self._hover_pos = -1
         self._resize = None
         self._dragged = False
         self._redraw_after = None
@@ -63,8 +177,10 @@ class VirtualList(tk.Frame):
         b.bind("<Button-1>", self._click)
         b.bind("<Control-Button-1>", lambda e: self._click(e, ctrl=True))
         b.bind("<Shift-Button-1>", lambda e: self._click(e, shift=True))
-        b.bind("<Double-Button-1>", lambda e: self.app.open_selected())
+        b.bind("<Double-Button-1>", self._double_click)
         b.bind("<Button-3>", self._right_click)
+        b.bind("<Motion>", self._body_motion)
+        b.bind("<Leave>", self._body_leave)
         b.bind("<MouseWheel>", self._wheel)
         b.bind("<FocusIn>", lambda e: self.redraw())
         b.bind("<FocusOut>", lambda e: self.redraw())
@@ -73,15 +189,25 @@ class VirtualList(tk.Frame):
             b.bind(f"<Shift-{key}>", lambda e, st=step: self._key_move(st, True))
         b.bind("<Return>", lambda e: self.app.open_selected())
         b.bind("<Delete>", lambda e: self.app.delete_selected())
+        b.bind("<Shift-Delete>", lambda e: self.app.delete_permanently_selected())
         b.bind("<Control-a>", lambda e: self.select_all())
         self.header.bind("<Configure>", lambda e: self.draw_header())
         self.header.bind("<Button-1>", self._header_press)
+        self.header.bind("<Double-Button-1>", self._header_double_click)
         self.header.bind("<B1-Motion>", self._header_drag)
         self.header.bind("<ButtonRelease-1>", self._header_release)
+        self.header.bind("<Button-3>", self._header_right_click)
         self.header.bind("<Motion>", self._header_motion)
         self.header.bind("<MouseWheel>", self._wheel)
 
-    # ---- data -----------------------------------------------------------
+    # ---- columns & metrics ----------------------------------------------
+
+    def active_cols(self) -> list[tuple[str, str, str]]:
+        vis = self.app.engine.settings.visible_columns or DEFAULT_COLUMNS
+        out = [(k, _COL_META[k][0], _COL_META[k][1]) for k in vis if k in _COL_META]
+        if not out or out[0][0] != "name":
+            out = [("name", "Name", "w")] + [c for c in out if c[0] != "name"]
+        return out
 
     def _init_font_metrics(self) -> None:
         self._ascii_w = tuple(self.font.measure(chr(c)) if 32 <= c < 127 else 7 for c in range(128))
@@ -95,39 +221,46 @@ class VirtualList(tk.Frame):
         self._dir_fit_cache = {}
 
     def _ensure_tcl_draw(self) -> None:
-        if self.tk.eval("info procs _mf_draw"):
+        if self.tk.eval("info procs _mf_draw_v2"):
             return
         self.tk.eval("""
-proc _mf_draw {c fnt fg rowh w x_path x_size x_mtime x_ext rows} {
+proc _mf_draw_v2 {c fnt bfnt fg accfg rowh w rows} {
     $c delete all
     set w1 [expr {$w - 1}]
     set yoff [expr {$rowh - 4}]
     set tyoff [expr {$rowh / 2}]
     foreach r $rows {
-        lassign $r y selbg cur iconcol nm ptxt sz mt ftype
+        lassign $r y rowbg cur iconcol nm nm_bold cells
         set y1 [expr {$y + 4}]
         set y2 [expr {$y + $yoff}]
         set ty [expr {$y + $tyoff}]
-        if {$selbg ne ""} {
-            $c create rectangle 0 $y $w [expr {$y + $rowh}] -fill $selbg -outline ""
+        if {$rowbg ne ""} {
+            $c create rectangle 0 $y $w [expr {$y + $rowh}] -fill $rowbg -outline ""
         }
         if {$cur ne ""} {
             $c create rectangle 0 $y $w1 [expr {$y + $rowh - 1}] -outline $cur -dash {1 2}
         }
         $c create rectangle 4 $y1 14 $y2 -fill $iconcol -outline ""
-        $c create text 20 $ty -anchor w -font $fnt -fill $fg -text $nm
-        $c create text $x_path $ty -anchor w -font $fnt -fill $fg -text $ptxt
-        $c create text $x_size $ty -anchor e -font $fnt -fill $fg -text $sz
-        $c create text $x_mtime $ty -anchor w -font $fnt -fill $fg -text $mt
-        $c create text $x_ext $ty -anchor w -font $fnt -fill $fg -text $ftype
+        if {$nm_bold} {
+            $c create text 20 $ty -anchor w -font $bfnt -fill $accfg -text $nm
+        } else {
+            $c create text 20 $ty -anchor w -font $fnt -fill $fg -text $nm
+        }
+        foreach cell $cells {
+            lassign $cell cx canchor ctxt
+            if {$ctxt ne ""} {
+                $c create text $cx $ty -anchor $canchor -font $fnt -fill $fg -text $ctxt
+            }
+        }
     }
 }
 """)
 
     def widths(self) -> dict:
         w = self.app.engine.settings.column_widths
-        if "ext" not in w:
-            w["ext"] = 80
+        for col, dw in DEFAULT_COLUMN_WIDTHS.items():
+            if col not in w:
+                w[col] = dw
         return w
 
     def set_ids(self, ids: list[int], keep_view: bool = False) -> None:
@@ -142,6 +275,7 @@ proc _mf_draw {c fnt fg rowh w x_path x_size x_mtime x_ext rows} {
             self.sel = {p for p, i in enumerate(ids[:200000]) if i in keep_ids}
         self.cursor = min(self.cursor, len(ids) - 1) if keep_view else -1
         self.anchor = self.cursor
+        self._hover_pos = -1
         self._clamp()
         self.redraw()
         new_sel_ids = {ids[p] for p in self.sel if p < len(ids)} if self.sel else set()
@@ -155,6 +289,7 @@ proc _mf_draw {c fnt fg rowh w x_path x_size x_mtime x_ext rows} {
 
     def set_font_size(self, size: int) -> None:
         self.font.configure(size=size)
+        self.bold_font.configure(size=size)
         self.rowh = self.font.metrics("linespace") + 4
         self._init_font_metrics()
         self.header.configure(height=self.rowh + 2)
@@ -171,7 +306,7 @@ proc _mf_draw {c fnt fg rowh w x_path x_size x_mtime x_ext rows} {
 
     def _fit(self, text: str, width: int) -> str:
         if width <= 8 or not text:
-            return text
+            return ""
         n = len(text)
         if text.isascii():
             if n * self._max_ascii_w <= width:
@@ -219,9 +354,10 @@ proc _mf_draw {c fnt fg rowh w x_path x_size x_mtime x_ext rows} {
         h.delete("all")
         h.configure(bg=COLORS["header_bg"])
         s = self.app.engine.settings
+        widths = self.widths()
         x = 0
-        for key, title in self.COLS:
-            w = self.widths()[key]
+        for key, title, _align in self.active_cols():
+            w = widths[key]
             label = _(title)
             if key == s.sort_key:
                 label += "  ▲" if s.sort_ascending else "  ▼"
@@ -264,6 +400,31 @@ proc _mf_draw {c fnt fg rowh w x_path x_size x_mtime x_ext rows} {
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _cell_value(self, idx, i: int, col: str, is_dir: bool, show_dir_sizes: bool, sz_mode: str, folder_lbl: str, rh) -> str:
+        if col == "path":
+            return "" if idx.parent[i] < 0 else idx.parent_path(i)
+        if col == "size":
+            sz = idx.size[i]
+            return (format_size(sz, sz_mode) if show_dir_sizes else "") if is_dir else format_size(sz, sz_mode)
+        if col == "mtime":
+            return format_time(idx.mtime[i])
+        if col == "ctime":
+            return format_time(idx.ctime[i])
+        if col == "atime":
+            return format_time(idx.atime[i])
+        if col == "ext":
+            return folder_lbl if is_dir else split_ext(idx.names[i]).upper()
+        if col == "attrib":
+            return format_attribs(idx.attrs[i])
+        if col == "run_count":
+            if rh is None or not rh.nonempty():
+                return ""
+            cnt = rh.count(idx.full_path(i))
+            return f"{cnt:,}" if cnt > 0 else ""
+        if col == "path_len":
+            return str(len(idx.full_path(i)))
+        return ""
+
     def redraw(self) -> None:
         if self._redraw_after is not None:
             self.after_cancel(self._redraw_after)
@@ -279,16 +440,21 @@ proc _mf_draw {c fnt fg rowh w x_path x_size x_mtime x_ext rows} {
         n_idx = len(idx.names)
         s = engine.settings
         show_dir_sizes = s.show_folder_sizes and idx.folder_sizes_ready
+        sz_mode = s.size_format
         total = len(self.ids)
         widths = self.widths()
-        wn, wp, ws, wm, we = widths["name"], widths["path"], widths["size"], widths["mtime"], widths["ext"]
+        cols = self.active_cols()
+        wn = widths["name"]
         name_w = wn - 24
-        path_w = wp - 10
-        ext_w = we - 10
-        x_path = wn + 6
-        x_size = wn + wp + ws - 8
-        x_mtime = wn + wp + ws + 6
-        x_ext = wn + wp + ws + wm + 6
+        extra_cols = []
+        cur_x = wn
+        path_w = widths.get("path", 380) - 10
+        for key, _title, align in cols[1:]:
+            cw = widths[key]
+            draw_x = (cur_x + cw - 8) if align == "e" else (cur_x + 6)
+            extra_cols.append((key, align, draw_x, cw - 10))
+            cur_x += cw
+
         cache_key = (id(idx), idx.rev, path_w)
         if self._dir_cache_key != cache_key:
             self._dir_cache_key = cache_key
@@ -304,13 +470,20 @@ proc _mf_draw {c fnt fg rowh w x_path x_size x_mtime x_ext rows} {
         nvis = h // rowh + 1
         sel = self.sel
         cursor = self.cursor
+        hover = self._hover_pos
+        alt_bg = COLORS.get("alt_bg", "") if s.alternate_row_color else ""
+        hover_bg = COLORS.get("hover_bg", "")
         sel_bg = COLORS["sel"] if focus else COLORS["sel_inactive"]
         dim_col = COLORS["dim"] if focus else ""
         fg = COLORS["fg"]
+        acc_fg = COLORS["accent"]
+        hl_terms = [t.lower() for t in query.highlight_terms(self.app.var.get(), self.app.flags())] if s.highlight_matches else []
         folder_col, file_col = COLORS["folder"], COLORS["file"]
-        folder_label = self._fit(_("Folder"), ext_w)
-        names, parent, attrs, size_arr, mtime_arr = idx.names, idx.parent, idx.attrs, idx.size, idx.mtime
+        folder_label = _("Folder")
+        names, parent, attrs, mtime_arr = idx.names, idx.parent, idx.attrs, idx.mtime
+        rh = engine.run_history if s.run_history_enabled else None
         need_meta = False
+        need_meta_cols = any(k in ("size", "mtime", "ctime", "atime") for k, _t, _a in cols)
         rows = []
         fit = self._fit
         for r in range(nvis):
@@ -322,31 +495,44 @@ proc _mf_draw {c fnt fg rowh w x_path x_size x_mtime x_ext rows} {
                 continue
             is_dir = bool(attrs[i] & FILE_ATTRIBUTE_DIRECTORY)
             nm = names[i]
-            p = parent[i]
-            if p < 0:
-                ptxt = ""
-            else:
-                ptxt = dir_fit.get(p)
-                if ptxt is None:
-                    ptxt = fit(idx.parent_path(i), path_w)
-                    dir_fit[p] = ptxt
-            mt = mtime_arr[i]
-            if mt == 0.0:
+            if need_meta_cols and mtime_arr[i] == 0.0:
                 need_meta = True
-            sz = size_arr[i]
+            if pos in sel:
+                rbg = sel_bg
+            elif pos == hover:
+                rbg = hover_bg
+            elif alt_bg and (pos & 1):
+                rbg = alt_bg
+            else:
+                rbg = ""
+            nm_low = idx.lower[i]
+            nm_bold = 1 if (hl_terms and any(t in nm_low for t in hl_terms)) else 0
+            cells = []
+            for key, align, draw_x, avail_w in extra_cols:
+                if key == "path":
+                    p = parent[i]
+                    if p < 0:
+                        ctxt = ""
+                    else:
+                        ctxt = dir_fit.get(p)
+                        if ctxt is None:
+                            ctxt = fit(idx.parent_path(i), avail_w)
+                            dir_fit[p] = ctxt
+                else:
+                    raw_val = self._cell_value(idx, i, key, is_dir, show_dir_sizes, sz_mode, folder_label, rh)
+                    ctxt = raw_val if align == "e" else fit(raw_val, avail_w)
+                cells.append((draw_x, align, ctxt))
             rows.append((
                 r * rowh,
-                sel_bg if pos in sel else "",
+                rbg,
                 dim_col if pos == cursor and focus else "",
                 folder_col if is_dir else file_col,
                 fit(nm, name_w),
-                ptxt,
-                (format_size(sz) if show_dir_sizes else "") if is_dir else format_size(sz),
-                format_time(mt),
-                folder_label if is_dir else fit(split_ext(nm).upper(), ext_w),
+                nm_bold,
+                cells,
             ))
         self._ensure_tcl_draw()
-        c.tk.call("_mf_draw", c._w, self.font.name, fg, rowh, w, x_path, x_size, x_mtime, x_ext, rows)
+        c.tk.call("_mf_draw_v2", c._w, self.font.name, self.bold_font.name, fg, acc_fg, rowh, w, rows)
         if need_meta and not engine.filling:
             self._schedule_visible_meta()
         page = max(1, h // rowh)
@@ -388,11 +574,22 @@ proc _mf_draw {c fnt fg rowh w x_path x_size x_mtime x_ext rows} {
             self.first = pos - self._page() + 1
         self._clamp()
 
-    # ---- selection ------------------------------------------------------
+    # ---- selection & hover ----------------------------------------------
 
     def _pos_at(self, y: int) -> int:
         pos = self.first + y // self.rowh
         return pos if 0 <= pos < len(self.ids) else -1
+
+    def _body_motion(self, e) -> None:
+        pos = self._pos_at(e.y)
+        if pos != self._hover_pos:
+            self._hover_pos = pos
+            self.request_redraw()
+
+    def _body_leave(self, _e) -> None:
+        if self._hover_pos != -1:
+            self._hover_pos = -1
+            self.request_redraw()
 
     def _click(self, e, ctrl: bool = False, shift: bool = False):
         self.body.focus_set()
@@ -413,6 +610,13 @@ proc _mf_draw {c fnt fg rowh w x_path x_size x_mtime x_ext rows} {
         self.redraw()
         self.app.selection_changed()
         return "break"
+
+    def _double_click(self, e) -> None:
+        col = self._col_at(e.x)
+        if col == "path" and self.app.engine.settings.open_path_on_dblclick:
+            self.app.open_path()
+        else:
+            self.app.open_selected()
 
     def _right_click(self, e) -> None:
         self.body.focus_set()
@@ -463,20 +667,22 @@ proc _mf_draw {c fnt fg rowh w x_path x_size x_mtime x_ext rows} {
         self.redraw()
         self.app.selection_changed()
 
-    # ---- header interaction --------------------------------------------
+    # ---- header interaction & column sizing -----------------------------
 
     def _border_at(self, x: int):
         edge = 0
-        for key, _t in self.COLS:
-            edge += self.widths()[key]
+        widths = self.widths()
+        for key, _t, _a in self.active_cols():
+            edge += widths[key]
             if abs(x - edge) <= 4:
                 return key
         return None
 
     def _col_at(self, x: int):
         edge = 0
-        for key, _t in self.COLS:
-            edge += self.widths()[key]
+        widths = self.widths()
+        for key, _t, _a in self.active_cols():
+            edge += widths[key]
             if x < edge:
                 return key
         return None
@@ -489,10 +695,16 @@ proc _mf_draw {c fnt fg rowh w x_path x_size x_mtime x_ext rows} {
         key = self._border_at(e.x)
         self._resize = (key, e.x, self.widths()[key]) if key else None
 
+    def _header_double_click(self, e) -> None:
+        key = self._border_at(e.x)
+        if key:
+            self.auto_fit_column(key)
+            self._resize = None
+
     def _header_drag(self, e) -> None:
         if self._resize:
             key, x0, w0 = self._resize
-            self.widths()[key] = max(30, w0 + e.x - x0)
+            self.widths()[key] = max(36, w0 + e.x - x0)
             self._dragged = True
             self.draw_header()
             self.redraw()
@@ -504,6 +716,51 @@ proc _mf_draw {c fnt fg rowh w x_path x_size x_mtime x_ext rows} {
                 self.app.sort_by(key)
         self._resize = None
 
+    def _header_right_click(self, e) -> None:
+        col = self._col_at(e.x)
+        m = tk.Menu(self, tearoff=0)
+        s = self.app.engine.settings
+        for key, title, _a in ALL_COLS:
+            on = key in s.visible_columns
+            m.add_checkbutton(
+                label=_(title),
+                 state="disabled" if key == "name" else "normal",
+                command=lambda k=key: self.app.toggle_column(k),
+                variable=self.app.col_vars[key],
+            )
+            self.app.col_vars[key].set(on or key == "name")
+        m.add_separator()
+        if col:
+            m.add_command(label=_("Size Column to Fit"), command=lambda c=col: self.auto_fit_column(c))
+        m.add_command(label=_("Size All Columns to Fit"), command=self.auto_fit_all_columns)
+        m.tk_popup(e.x_root, e.y_root)
+
+    def auto_fit_column(self, col: str) -> None:
+        idx = self.app.engine.index
+        s = self.app.engine.settings
+        show_dir_sizes = s.show_folder_sizes and idx.folder_sizes_ready
+        rh = self.app.engine.run_history if s.run_history_enabled else None
+        folder_lbl = _("Folder")
+        title = _(_COL_META[col][0])
+        best = self.font.measure(title + "  ▲") + 18
+        sample = self.ids[self.first : self.first + max(60, self._page() * 2)]
+        for i in sample:
+            if i >= len(idx):
+                continue
+            if col == "name":
+                best = max(best, self.font.measure(idx.names[i]) + 32)
+            else:
+                val = self._cell_value(idx, i, col, idx.is_dir(i), show_dir_sizes, s.size_format, folder_lbl, rh)
+                if val:
+                    best = max(best, self.font.measure(val) + 20)
+        self.widths()[col] = max(44, min(720, best))
+        self.draw_header()
+        self.redraw()
+
+    def auto_fit_all_columns(self) -> None:
+        for key, _t, _a in self.active_cols():
+            self.auto_fit_column(key)
+
 
 class SearchWindow(tk.Toplevel):
     def __init__(self, ctl: "Controller", query_text: str = "") -> None:
@@ -514,17 +771,25 @@ class SearchWindow(tk.Toplevel):
         self.cancel = threading.Event()
         self.seq = 0
         self._after = None
+        self._hist_after = None
         self.last_rev = -1
         self.last_meta_rev = -1
         self.last_index_id = 0
         self.last_run = 0.0
         self._last_right_state = None
         self.error = ""
+        self.folder_scope: tuple[str, bool] | None = None
+        self._nav_stack: list[str] = [query_text] if query_text else [""]
+        self._nav_pos = 0
+        self._nav_jumping = False
+
         self.title("M-Finder")
         self.geometry(s.geometry)
         self.minsize(480, 240)
         self.configure(bg=COLORS["window"])
         theme.apply_window(self)
+        if s.always_on_top:
+            self.wm_attributes("-topmost", True)
         try:
             self.iconbitmap(ctl.icon_path)
         except tk.TclError:
@@ -537,6 +802,13 @@ class SearchWindow(tk.Toplevel):
         self.v_status = tk.BooleanVar(value=s.show_status_bar)
         self.v_preview = tk.BooleanVar(value=s.show_preview)
         self.v_ppos = tk.StringVar(value=s.preview_pos if s.preview_pos in ("bottom", "right", "left") else "right")
+        self.v_ontop = tk.BooleanVar(value=s.always_on_top)
+        self.v_sidebar = tk.BooleanVar(value=s.show_folders_sidebar)
+        self.v_altrow = tk.BooleanVar(value=s.alternate_row_color)
+        self.v_hl = tk.BooleanVar(value=s.highlight_matches)
+        self.v_hide_empty = tk.BooleanVar(value=s.hide_empty_search)
+        self.v_szfmt = tk.StringVar(value=s.size_format if s.size_format in ("kb", "auto", "bytes") else "kb")
+        self.col_vars = {k: tk.BooleanVar(value=k in s.visible_columns or k == "name") for k, _t, _a in ALL_COLS}
         self._preview_after = None
         self.var = tk.StringVar(value=query_text)
 
@@ -548,11 +820,18 @@ class SearchWindow(tk.Toplevel):
         self.cb_filter.bind("<<ComboboxSelected>>", self._filter_changed)
         self.entry = ttk.Entry(top, textvariable=self.var, font=("Segoe UI", s.font_size))
         self.entry.pack(side="left", fill="x", expand=True)
-        self.paned = tk.PanedWindow(self, orient="vertical", sashwidth=5, bd=0, bg=COLORS["line"], sashrelief="flat")
-        self.paned.pack(fill="both", expand=True)
+        self.btn_hist = ttk.Button(top, text="▾", width=2, command=self.show_history_popup)
+        self.btn_hist.pack(side="left", padx=(2, 0))
+
+        self.outer_paned = tk.PanedWindow(self, orient="horizontal", sashwidth=5, bd=0, bg=COLORS["line"], sashrelief="flat")
+        self.outer_paned.pack(fill="both", expand=True)
+        self.sidebar = FolderSidebar(self.outer_paned, self)
+        self.paned = tk.PanedWindow(self.outer_paned, orient="vertical", sashwidth=5, bd=0, bg=COLORS["line"], sashrelief="flat")
         self.list = VirtualList(self.paned, self)
         self.preview = PreviewPane(self.paned, self)
+        self.layout_sidebar()
         self.layout_preview()
+
         self.statusbar = ttk.Frame(self)
         self.lbl_left = ttk.Label(self.statusbar, text="")
         self.lbl_right = ttk.Label(self.statusbar, text="")
@@ -565,7 +844,7 @@ class SearchWindow(tk.Toplevel):
 
         self.var.trace_add("write", lambda *_a: self.schedule_search())
         self.entry.bind("<Down>", lambda e: self._focus_list())
-        self.entry.bind("<Return>", lambda e: self._focus_list())
+        self.entry.bind("<Return>", lambda e: (self._commit_history(), self._focus_list()))
         for seq, fn in (
             ("<Escape>", ctl.quit),
             ("<Control-i>", lambda: self._toggle(self.v_case)),
@@ -573,8 +852,17 @@ class SearchWindow(tk.Toplevel):
             ("<Control-u>", lambda: self._toggle(self.v_path)),
             ("<Control-r>", lambda: self._toggle(self.v_regex)),
             ("<Control-p>", self.options),
+            ("<Control-Shift-F>", self.advanced_search),
+            ("<Control-Shift-f>", self.advanced_search),
+            ("<F2>", self.rename_selected),
+            ("<Control-F2>", self.batch_rename_selected),
             ("<F5>", ctl.rebuild),
             ("<F6>", self.open_path),
+            ("<Alt-Return>", self.properties_selected),
+            ("<Control-t>", self.toggle_on_top_key),
+            ("<Alt-d>", self.toggle_sidebar_key),
+            ("<Alt-Left>", lambda: self.navigate_history(-1)),
+            ("<Alt-Right>", lambda: self.navigate_history(1)),
             ("<Control-n>", ctl.new_window),
             ("<Control-w>", self.on_close),
             ("<Control-d>", self.add_bookmark),
@@ -582,6 +870,9 @@ class SearchWindow(tk.Toplevel):
             ("<Control-l>", self._focus_entry),
             ("<F3>", self._focus_entry),
             ("<Control-Shift-C>", self.copy_full_path),
+            ("<Control-Shift-c>", self.copy_full_path),
+            ("<Control-Shift-X>", self.copy_files),
+            ("<Control-Shift-x>", self.copy_files),
             ("<Control-c>", self._copy_shortcut),
             ("<Control-plus>", lambda: self.zoom(1)),
             ("<Control-equal>", lambda: self.zoom(1)),
@@ -599,7 +890,7 @@ class SearchWindow(tk.Toplevel):
     def engine(self) -> Engine:
         return self.ctl.engine
 
-    # ---- searching ---------------------------------------------------------
+    # ---- searching & history -----------------------------------------------
 
     def flags(self) -> query.Flags:
         return query.Flags(case=self.v_case.get(), ww=self.v_ww.get(), path=self.v_path.get(), regex=self.v_regex.get())
@@ -608,6 +899,60 @@ class SearchWindow(tk.Toplevel):
         if self._after is not None:
             self.after_cancel(self._after)
         self._after = self.after(30, self.run_search)
+        if not self._nav_jumping:
+            if self._hist_after is not None:
+                self.after_cancel(self._hist_after)
+            self._hist_after = self.after(900, self._commit_history)
+
+    def _commit_history(self) -> None:
+        self._hist_after = None
+        q = self.var.get().strip()
+        if q:
+            self.ctl.settings.push_search_history(q)
+        if not self._nav_jumping and (not self._nav_stack or self._nav_stack[self._nav_pos] != self.var.get()):
+            self._nav_stack = self._nav_stack[: self._nav_pos + 1] + [self.var.get()]
+            if len(self._nav_stack) > 60:
+                self._nav_stack = self._nav_stack[-60:]
+            self._nav_pos = len(self._nav_stack) - 1
+
+    def navigate_history(self, delta: int) -> None:
+        nxt = self._nav_pos + delta
+        if 0 <= nxt < len(self._nav_stack):
+            self._nav_pos = nxt
+            self._nav_jumping = True
+            try:
+                self.var.set(self._nav_stack[nxt])
+            finally:
+                self._nav_jumping = False
+
+    def show_history_popup(self) -> None:
+        hist = self.ctl.settings.search_history
+        m = tk.Menu(self, tearoff=0)
+        if not hist:
+            m.add_command(label=_("(none)"), state="disabled")
+        else:
+            for q in hist[:25]:
+                m.add_command(label=q if len(q) <= 70 else q[:67] + "…", command=lambda x=q: self.var.set(x))
+            m.add_separator()
+            m.add_command(label=_("Clear Search History"), command=self.clear_search_history)
+        try:
+            x = self.entry.winfo_rootx()
+            y = self.entry.winfo_rooty() + self.entry.winfo_height()
+        except tk.TclError:
+            return
+        m.tk_popup(x, y)
+
+    def clear_search_history(self) -> None:
+        self.ctl.settings.search_history.clear()
+        try:
+            self.ctl.settings.save()
+        except OSError:
+            pass
+
+    def set_folder_scope(self, scope: tuple[str, bool] | None) -> None:
+        if self.folder_scope != scope:
+            self.folder_scope = scope
+            self.run_search()
 
     def run_search(self, keep_view: bool = False) -> None:
         self._after = None
@@ -619,6 +964,7 @@ class SearchWindow(tk.Toplevel):
         text = self.var.get()
         flags = self.flags()
         flt = s.current_filter
+        fscope = self.folder_scope
         self.last_index_id = id(self.engine.index)
         self.last_run = time.time()
         rev = self.engine.index.rev
@@ -626,9 +972,16 @@ class SearchWindow(tk.Toplevel):
         self._set_title()
         self.preview.highlight()
 
+        if s.hide_empty_search and not text.strip() and flt == "All" and fscope is None:
+            self.error = ""
+            self.list.set_ids([], keep_view=False)
+            self.last_rev = rev
+            self.last_meta_rev = meta_rev
+            return
+
         def work() -> None:
             try:
-                ids = self.engine.search(text, s.sort_key, s.sort_ascending, cancel, flags, flt)
+                ids = self.engine.search(text, s.sort_key, s.sort_ascending, cancel, flags, flt, fscope)
             except query.QueryError as e:
                 self.q.put(("error", seq, str(e)))
                 return
@@ -652,6 +1005,8 @@ class SearchWindow(tk.Toplevel):
         except queue.Empty:
             pass
         idx = self.engine.index
+        if self.v_sidebar.get():
+            self.sidebar.refresh_roots()
         scrolling = time.perf_counter() - self.list.last_scroll_time < 0.35
         if (
             not self.engine.building
@@ -667,8 +1022,9 @@ class SearchWindow(tk.Toplevel):
             and idx.meta_rev != self.last_meta_rev
             and self.last_rev != -1
         ):
-            if query.sort_needs_meta(self.ctl.settings.sort_key) or query.query_needs_meta(self.var.get(), self.flags()):
-                if time.time() - self.last_run > 1.0:
+            s = self.ctl.settings
+            if query.sort_needs_meta(s.sort_key) or query.query_needs_meta(self.var.get(), self.flags(), s.custom_macros()) or self.engine.temp_omissions:
+                if time.time() - self.last_run > 0.4:
                     self.run_search(keep_view=True)
             else:
                 self.last_meta_rev = idx.meta_rev
@@ -678,7 +1034,7 @@ class SearchWindow(tk.Toplevel):
     def update_right_label(self) -> None:
         e = self.engine
         idx = e.index
-        state = (e.building, e.filling, id(idx), idx.rev, e.status)
+        state = (e.building, e.filling, id(idx), idx.rev, e.status, len(e.temp_omissions))
         if state == self._last_right_state:
             return
         self._last_right_state = state
@@ -690,6 +1046,8 @@ class SearchWindow(tk.Toplevel):
             txt = e.status
         else:
             n = f"{idx.live_count():,} " + _("objects")
+            if e.temp_omissions:
+                n += f"  [{_('Omitted:')} {len(e.temp_omissions):,}]"
             kinds = {r["kind"] for r in idx.roots}
             if kinds <= {"ntfs", "filelist"} and "ntfs" in kinds:
                 txt = n + "  (" + _("NTFS MFT + USN journal") + ")"
@@ -708,7 +1066,7 @@ class SearchWindow(tk.Toplevel):
         if key == s.sort_key:
             s.sort_ascending = not s.sort_ascending
         else:
-            s.sort_key, s.sort_ascending = key, key in ("name", "path", "ext")
+            s.sort_key, s.sort_ascending = key, key in ("name", "path", "ext", "attrib")
         self.set_sort(s.sort_key, s.sort_ascending)
 
     def set_sort(self, key: str, ascending: bool) -> None:
@@ -741,7 +1099,101 @@ class SearchWindow(tk.Toplevel):
             self.v_case.get(), self.v_ww.get(), self.v_path.get(), self.v_regex.get())
         self.run_search()
 
-    # ---- filters / bookmarks --------------------------------------------------------
+    # ---- view toggles & columns --------------------------------------------
+
+    def toggle_column(self, key: str) -> None:
+        if key == "name":
+            self.col_vars["name"].set(True)
+            return
+        s = self.ctl.settings
+        vis = list(s.visible_columns)
+        if key in vis:
+            vis.remove(key)
+            self.col_vars[key].set(False)
+        else:
+            order = [k for k, _t, _a in ALL_COLS]
+            vis.append(key)
+            vis.sort(key=lambda k: order.index(k) if k in order else 99)
+            self.col_vars[key].set(True)
+        s.visible_columns = vis
+        for w in self.ctl.windows:
+            for k, bv in w.col_vars.items():
+                bv.set(k in vis)
+            w.list.draw_header()
+            w.list.redraw()
+
+    def set_size_format(self) -> None:
+        self.ctl.settings.size_format = self.v_szfmt.get()
+        for w in self.ctl.windows:
+            w.v_szfmt.set(self.ctl.settings.size_format)
+            w.list.redraw()
+            w.update_left_label()
+
+    def toggle_altrow(self) -> None:
+        self.ctl.settings.alternate_row_color = self.v_altrow.get()
+        for w in self.ctl.windows:
+            w.v_altrow.set(self.ctl.settings.alternate_row_color)
+            w.list.redraw()
+
+    def toggle_highlight(self) -> None:
+        self.ctl.settings.highlight_matches = self.v_hl.get()
+        for w in self.ctl.windows:
+            w.v_hl.set(self.ctl.settings.highlight_matches)
+            w.list.redraw()
+
+    def toggle_hide_empty(self) -> None:
+        self.ctl.settings.hide_empty_search = self.v_hide_empty.get()
+        for w in self.ctl.windows:
+            w.v_hide_empty.set(self.ctl.settings.hide_empty_search)
+            w.run_search()
+
+    def toggle_on_top_key(self) -> None:
+        self.v_ontop.set(not self.v_ontop.get())
+        self.toggle_on_top()
+
+    def toggle_on_top(self) -> None:
+        on = self.v_ontop.get()
+        self.ctl.settings.always_on_top = on
+        self.wm_attributes("-topmost", on)
+
+    def toggle_sidebar_key(self) -> None:
+        self.v_sidebar.set(not self.v_sidebar.get())
+        self.toggle_sidebar()
+
+    def toggle_sidebar(self) -> None:
+        self._remember_sidebar_size()
+        on = self.v_sidebar.get()
+        self.ctl.settings.show_folders_sidebar = on
+        if not on and self.folder_scope is not None:
+            self.folder_scope = None
+            self.run_search()
+        self.layout_sidebar()
+
+    def _sidebar_shown(self) -> bool:
+        return str(self.sidebar) in [str(p) for p in self.outer_paned.panes()]
+
+    def _remember_sidebar_size(self) -> None:
+        try:
+            if self._sidebar_shown():
+                w = self.sidebar.winfo_width()
+                if w > 90:
+                    self.ctl.settings.folders_sidebar_width = w
+        except tk.TclError:
+            pass
+
+    def layout_sidebar(self) -> None:
+        s = self.ctl.settings
+        for w in (self.sidebar, self.paned):
+            try:
+                self.outer_paned.forget(w)
+            except tk.TclError:
+                pass
+        if self.v_sidebar.get():
+            self.sidebar.refresh_roots(force=True)
+            self.outer_paned.add(self.sidebar, minsize=130, width=max(150, s.folders_sidebar_width), stretch="never")
+        self.outer_paned.add(self.paned, minsize=200, stretch="always")
+
+    # ---- filters / bookmarks -----------------------------------------------
 
     def refresh_filters(self) -> None:
         s = self.ctl.settings
@@ -763,7 +1215,7 @@ class SearchWindow(tk.Toplevel):
             return
         f = self.flags()
         self.ctl.set_filters(
-            self.ctl.settings.filters + [{"name": name, "search": self.var.get(), "case": f.case, "ww": f.ww, "path": f.path, "regex": f.regex}]
+            self.ctl.settings.filters + [{"name": name, "search": self.var.get(), "macro": "", "case": f.case, "ww": f.ww, "path": f.path, "regex": f.regex}]
         )
 
     def add_bookmark(self) -> None:
@@ -799,6 +1251,13 @@ class SearchWindow(tk.Toplevel):
         for b in bms:
             m.add_command(label=b["name"], command=lambda b=b: self.apply_bookmark(b))
 
+    def quick_dupe_search(self, expr: str, sort_col: str = "name", asc: bool = True) -> None:
+        cur = self.var.get().strip()
+        # Strip previous bare dupe tokens so switching duplicate modes is clean
+        cleaned = " ".join(w for w in cur.split() if w.lower() not in ("dupe:", "sizedupe:", "dmdupe:", "namepartdupe:", "unique:"))
+        self.var.set(f"{cleaned} {expr}".strip())
+        self.set_sort(sort_col, asc)
+
     # ---- selection / actions --------------------------------------------------
 
     def _paths(self) -> list[str]:
@@ -814,7 +1273,12 @@ class SearchWindow(tk.Toplevel):
         if self.error:
             self.lbl_left.configure(text=self.error)
         elif sel:
-            self.lbl_left.configure(text=f"{sel:,} / {n:,} " + _("objects selected"))
+            idx = self.engine.index
+            s = self.ctl.settings
+            sel_ids = self.list.selected_ids()[:50000]
+            known_bytes = sum(idx.size[i] for i in sel_ids if i < len(idx) and idx.size[i] > 0 and (not idx.is_dir(i) or s.show_folder_sizes))
+            sz_txt = f"  ({format_size(known_bytes, 'auto')})" if known_bytes > 0 else ""
+            self.lbl_left.configure(text=f"{sel:,} / {n:,} " + _("objects selected") + sz_txt)
         else:
             self.lbl_left.configure(text=f"{n:,} " + _("objects"))
 
@@ -907,6 +1371,7 @@ class SearchWindow(tk.Toplevel):
         for p in paths:
             try:
                 winshell.open_item(p)
+                self.engine.record_run(p)
             except OSError as e:
                 messagebox.showerror("M-Finder", f"{p}\n\n{e}", parent=self)
                 break
@@ -915,9 +1380,28 @@ class SearchWindow(tk.Toplevel):
         for p in self._paths()[:10]:
             winshell.reveal(p)
 
+    def open_in_terminal(self) -> None:
+        paths = self._paths()
+        if paths:
+            winshell.open_terminal(paths[0])
+
+    def properties_selected(self) -> None:
+        for p in self._paths()[:5]:
+            winshell.show_properties(p)
+
     def _clip(self, text: str) -> None:
         self.clipboard_clear()
         self.clipboard_append(text)
+
+    def copy_files(self) -> None:
+        paths = self._paths()
+        if paths and not winshell.clipboard_files(paths, cut=False):
+            self.copy_full_path()
+
+    def cut_files(self) -> None:
+        paths = self._paths()
+        if paths:
+            winshell.clipboard_files(paths, cut=True)
 
     def copy_full_path(self) -> None:
         self._clip("\r\n".join(self._paths()))
@@ -929,6 +1413,33 @@ class SearchWindow(tk.Toplevel):
     def copy_parent_path(self) -> None:
         idx = self.engine.index
         self._clip("\r\n".join(idx.parent_path(i) for i in self.list.selected_ids()))
+
+    def _copy_delimited(self, delimiter: str) -> None:
+        ids = self.list.selected_ids()
+        if not ids:
+            return
+        idx = self.engine.index
+        s = self.ctl.settings
+        cols = self.list.active_cols()
+        show_dir_sizes = s.show_folder_sizes and idx.folder_sizes_ready
+        rh = self.engine.run_history if s.run_history_enabled else None
+        folder_lbl = _("Folder")
+        buf = io.StringIO()
+        writer = csv.writer(buf, delimiter=delimiter, lineterminator="\r\n")
+        writer.writerow([_(t) for _k, t, _a in cols])
+        for i in ids:
+            is_d = idx.is_dir(i)
+            row = [idx.names[i]]
+            for key, _t, _a in cols[1:]:
+                row.append(self.list._cell_value(idx, i, key, is_d, show_dir_sizes, s.size_format, folder_lbl, rh))
+            writer.writerow(row)
+        self._clip(buf.getvalue().rstrip("\r\n"))
+
+    def copy_as_csv(self) -> None:
+        self._copy_delimited(",")
+
+    def copy_as_tsv(self) -> None:
+        self._copy_delimited("\t")
 
     def _copy_shortcut(self) -> None:
         try:
@@ -942,6 +1453,80 @@ class SearchWindow(tk.Toplevel):
         else:
             self.copy_full_path()
 
+    def rename_selected(self) -> None:
+        ids = self.list.selected_ids()
+        if not ids:
+            return
+        if len(ids) > 1:
+            BatchRenameDialog(self, ids)
+            return
+        entry_id = ids[0]
+        idx = self.engine.index
+        old_name = idx.names[entry_id]
+        full = idx.full_path(entry_id)
+        new_name = ask_text(self, _("Rename"), _("New name:"), old_name)
+        if not new_name or new_name == old_name:
+            return
+        if any(ch in '<>:"/\\|?*' for ch in new_name) or new_name in (".", ".."):
+            messagebox.showerror(_("Rename"), _("Invalid file name:") + f" {new_name!r}", parent=self)
+            return
+        dst = os.path.join(os.path.dirname(full), new_name)
+        if os.path.exists(dst) and dst.lower() != full.lower():
+            messagebox.showerror(_("Rename"), _("Target already exists:") + f"\n{dst}", parent=self)
+            return
+        try:
+            os.rename(full, dst)
+            idx.relocate(entry_id, new_name, idx.parent[entry_id])
+            self.run_search(keep_view=True)
+        except OSError as e:
+            messagebox.showerror(_("Rename"), f"{full}\n\n{e}", parent=self)
+
+    def batch_rename_selected(self) -> None:
+        ids = self.list.selected_ids()
+        if ids:
+            BatchRenameDialog(self, ids)
+
+    def copy_to_folder(self) -> None:
+        self._transfer_selected(move=False)
+
+    def move_to_folder(self) -> None:
+        self._transfer_selected(move=True)
+
+    def _transfer_selected(self, move: bool) -> None:
+        ids = self.list.selected_ids()
+        if not ids:
+            return
+        dest = filedialog.askdirectory(parent=self, title=_("Move to Folder") if move else _("Copy to Folder"))
+        if not dest:
+            return
+        dest = os.path.normpath(dest)
+        idx = self.engine.index
+        paths = [idx.full_path(i) for i in ids]
+        try:
+            ok = winshell.copy_or_move(paths, dest, move=move)
+        except OSError as e:
+            messagebox.showerror("M-Finder", str(e), parent=self)
+            return
+        if ok and move:
+            dest_id = idx.resolve(dest)
+            for i, p in zip(ids, paths):
+                if not os.path.lexists(p):
+                    if dest_id is not None:
+                        idx.relocate(i, os.path.basename(p.rstrip("\\/")), dest_id)
+                    else:
+                        idx.remove(i)
+            self.run_search(keep_view=True)
+
+    def omit_selected(self) -> None:
+        paths = self._paths()
+        if paths:
+            self.engine.omit_paths(paths)
+            self.run_search(keep_view=True)
+
+    def clear_omissions(self) -> None:
+        self.engine.clear_omissions()
+        self.run_search(keep_view=True)
+
     def delete_selected(self) -> None:
         ids = self.list.selected_ids()
         if not ids:
@@ -949,6 +1534,18 @@ class SearchWindow(tk.Toplevel):
         idx = self.engine.index
         paths = [idx.full_path(i) for i in ids]
         winshell.recycle(paths)
+        for i, p in zip(ids, paths):
+            if not os.path.lexists(p):
+                idx.remove(i)
+        self.run_search(keep_view=True)
+
+    def delete_permanently_selected(self) -> None:
+        ids = self.list.selected_ids()
+        if not ids:
+            return
+        idx = self.engine.index
+        paths = [idx.full_path(i) for i in ids]
+        winshell.delete_permanently(paths)
         for i, p in zip(ids, paths):
             if not os.path.lexists(p):
                 idx.remove(i)
@@ -976,15 +1573,28 @@ class SearchWindow(tk.Toplevel):
         st = "normal" if self.list.sel else "disabled"
         m.add_command(label=_("Open"), command=self.open_selected, state=st)
         m.add_command(label=_("Open Path"), command=self.open_path, state=st, accelerator="F6")
+        m.add_command(label=_("Open in Terminal"), command=self.open_in_terminal, state=st)
         m.add_separator()
+        m.add_command(label=_("Copy Files"), command=self.copy_files, state=st, accelerator="Ctrl+Shift+X")
+        m.add_command(label=_("Cut Files"), command=self.cut_files, state=st)
         m.add_command(label=_("Copy Full Path to Clipboard"), command=self.copy_full_path, state=st, accelerator="Ctrl+Shift+C")
         m.add_command(label=_("Copy Name to Clipboard"), command=self.copy_name, state=st)
         m.add_command(label=_("Copy Path to Clipboard"), command=self.copy_parent_path, state=st)
+        m.add_command(label=_("Copy as CSV"), command=self.copy_as_csv, state=st)
+        m.add_command(label=_("Copy as TSV"), command=self.copy_as_tsv, state=st)
+        m.add_separator()
+        m.add_command(label=_("Copy to Folder..."), command=self.copy_to_folder, state=st)
+        m.add_command(label=_("Move to Folder..."), command=self.move_to_folder, state=st)
+        m.add_command(label=_("Rename..."), command=self.rename_selected, state=st, accelerator="F2")
+        m.add_command(label=_("Omit Result"), command=self.omit_selected, state=st)
         m.add_separator()
         m.add_command(label=_("Delete (Recycle Bin)"), command=self.delete_selected, state=st, accelerator="Del")
+        m.add_command(label=_("Delete Permanently"), command=self.delete_permanently_selected, state=st, accelerator="Shift+Del")
+        m.add_separator()
+        m.add_command(label=_("Properties"), command=self.properties_selected, state=st, accelerator="Alt+Enter")
         m.tk_popup(x, y)
 
-    # ---- menus -----------------------------------------------------------------
+    # ---- menus (kept strictly at 7 top-level cascades) --------------------------
 
     def _build_menu(self) -> None:
         ctl = self.ctl
@@ -1006,8 +1616,10 @@ class SearchWindow(tk.Toplevel):
         f.add_command(label=_("New Search Window"), command=ctl.new_window, accelerator="Ctrl+N")
         f.add_command(label=_("Open File List..."), command=self.open_filelist)
         f.add_separator()
-        f.add_command(label=_("Open"), command=self.open_selected)
+        f.add_command(label=_("Open"), command=self.open_selected, accelerator="Enter")
         f.add_command(label=_("Open Path"), command=self.open_path, accelerator="F6")
+        f.add_command(label=_("Open in Terminal"), command=self.open_in_terminal)
+        f.add_command(label=_("Properties"), command=self.properties_selected, accelerator="Alt+Enter")
         f.add_separator()
         f.add_command(label=_("Export..."), command=self.export)
         f.add_separator()
@@ -1015,31 +1627,63 @@ class SearchWindow(tk.Toplevel):
         f.add_command(label=_("Exit"), command=ctl.quit, accelerator="Esc")
 
         e = add_menu(_("Edit"))
+        e.add_command(label=_("Copy Files"), command=self.copy_files, accelerator="Ctrl+Shift+X")
+        e.add_command(label=_("Cut Files"), command=self.cut_files)
         e.add_command(label=_("Copy Full Path"), command=self.copy_full_path, accelerator="Ctrl+Shift+C")
         e.add_command(label=_("Copy Name"), command=self.copy_name)
         e.add_command(label=_("Copy Path"), command=self.copy_parent_path)
+        e.add_command(label=_("Copy as CSV"), command=self.copy_as_csv)
+        e.add_command(label=_("Copy as TSV"), command=self.copy_as_tsv)
+        e.add_separator()
+        e.add_command(label=_("Copy to Folder..."), command=self.copy_to_folder)
+        e.add_command(label=_("Move to Folder..."), command=self.move_to_folder)
+        e.add_command(label=_("Rename..."), command=self.rename_selected, accelerator="F2")
+        e.add_command(label=_("Advanced Rename..."), command=self.batch_rename_selected, accelerator="Ctrl+F2")
         e.add_separator()
         e.add_command(label=_("Select All"), command=lambda: self.list.select_all(), accelerator="Ctrl+A")
         e.add_command(label=_("Invert Selection"), command=lambda: self.list.invert_selection())
         e.add_separator()
+        e.add_command(label=_("Omit Result"), command=self.omit_selected)
         e.add_command(label=_("Delete (Recycle Bin)"), command=self.delete_selected, accelerator="Del")
+        e.add_command(label=_("Delete Permanently"), command=self.delete_permanently_selected, accelerator="Shift+Del")
 
         v = add_menu(_("View"))
         v.add_checkbutton(label=_("Status Bar"), variable=self.v_status, command=self.toggle_status)
+        v.add_checkbutton(label=_("Folders Sidebar"), variable=self.v_sidebar, command=self.toggle_sidebar, accelerator="Alt+D")
         pm = tk.Menu(v, tearoff=0)
         pm.add_checkbutton(label=_("Show Preview Pane"), variable=self.v_preview, command=self.toggle_preview, accelerator="F4")
         pm.add_separator()
         for value, title in (("bottom", "Bottom"), ("right", "Right"), ("left", "Left")):
             pm.add_radiobutton(label=_(title), variable=self.v_ppos, value=value, command=self.set_preview_pos)
         v.add_cascade(label=_("Preview Pane"), menu=pm)
+        cm = tk.Menu(v, tearoff=0)
+        for key, title, _a in ALL_COLS:
+            cm.add_checkbutton(
+                label=_(title),
+                state="disabled" if key == "name" else "normal",
+                variable=self.col_vars[key],
+                command=lambda k=key: self.toggle_column(k),
+            )
+        cm.add_separator()
+        cm.add_command(label=_("Size All Columns to Fit"), command=lambda: self.list.auto_fit_all_columns())
+        v.add_cascade(label=_("Columns"), menu=cm)
+        szm = tk.Menu(v, tearoff=0)
+        for val, lbl in (("kb", _("Kilobytes (KB)")), ("auto", _("Auto (B / KB / MB / GB)")), ("bytes", _("Exact Bytes"))):
+            szm.add_radiobutton(label=lbl, variable=self.v_szfmt, value=val, command=self.set_size_format)
+        v.add_cascade(label=_("Size Format"), menu=szm)
+        v.add_separator()
+        v.add_checkbutton(label=_("Always on Top"), variable=self.v_ontop, command=self.toggle_on_top, accelerator="Ctrl+T")
+        v.add_checkbutton(label=_("Alternate Row Colors"), variable=self.v_altrow, command=self.toggle_altrow)
+        v.add_checkbutton(label=_("Highlight Search Terms"), variable=self.v_hl, command=self.toggle_highlight)
+        v.add_checkbutton(label=_("Hide Results When Search Is Empty"), variable=self.v_hide_empty, command=self.toggle_hide_empty)
         v.add_separator()
         v.add_command(label=_("Zoom In"), command=lambda: self.zoom(1), accelerator="Ctrl++")
         v.add_command(label=_("Zoom Out"), command=lambda: self.zoom(-1), accelerator="Ctrl+-")
         v.add_command(label=_("Reset Zoom"), command=lambda: self.zoom(0), accelerator="Ctrl+0")
         v.add_separator()
         sm = tk.Menu(v, tearoff=0)
-        for key, title in (("name", "Name"), ("path", "Path"), ("size", "Size"), ("mtime", "Date Modified"), ("ext", "Extension")):
-            sm.add_command(label=_(title), command=lambda k=key: self.set_sort(k, k in ("name", "path", "ext")))
+        for key, title, _a in ALL_COLS:
+            sm.add_command(label=_(title), command=lambda k=key: self.set_sort(k, k in ("name", "path", "ext", "attrib")))
         sm.add_separator()
         sm.add_command(label=_("Ascending"), command=lambda: self.set_sort(self.ctl.settings.sort_key, True))
         sm.add_command(label=_("Descending"), command=lambda: self.set_sort(self.ctl.settings.sort_key, False))
@@ -1051,6 +1695,16 @@ class SearchWindow(tk.Toplevel):
         s.add_checkbutton(label=_("Match Path"), variable=self.v_path, command=self.apply_flags, accelerator="Ctrl+U")
         s.add_checkbutton(label=_("Enable Regex"), variable=self.v_regex, command=self.apply_flags, accelerator="Ctrl+R")
         s.add_separator()
+        s.add_command(label=_("Advanced Search..."), command=self.advanced_search, accelerator="Ctrl+Shift+F")
+        dm = tk.Menu(s, tearoff=0)
+        dm.add_command(label=_("Duplicate Names (dupe:)"), command=lambda: self.quick_dupe_search("dupe:", "name", True))
+        dm.add_command(label=_("Duplicate Sizes (sizedupe:)"), command=lambda: self.quick_dupe_search("sizedupe:", "size", False))
+        dm.add_command(label=_("Duplicate Dates (dmdupe:)"), command=lambda: self.quick_dupe_search("dmdupe:", "mtime", False))
+        dm.add_command(label=_("Duplicate Stems (namepartdupe:)"), command=lambda: self.quick_dupe_search("namepartdupe:", "name", True))
+        dm.add_separator()
+        dm.add_command(label=_("Unique Names (unique:)"), command=lambda: self.quick_dupe_search("unique:", "name", True))
+        s.add_cascade(label=_("Find Duplicates"), menu=dm)
+        s.add_separator()
         s.add_command(label=_("Add to Filters..."), command=self.add_filter)
         s.add_command(label=_("Organize Filters..."), command=lambda: organize_filters(self))
 
@@ -1060,6 +1714,9 @@ class SearchWindow(tk.Toplevel):
         t.add_command(label=_("Options..."), command=self.options, accelerator="Ctrl+P")
         t.add_command(label=_("Rebuild Index"), command=ctl.rebuild, accelerator="F5")
         t.add_command(label=_("Compute Folder Sizes Now"), command=ctl.compute_folder_sizes)
+        t.add_command(label=_("Run History..."), command=self.show_run_history)
+        t.add_command(label=_("Clear Temporary Omissions"), command=self.clear_omissions)
+        t.add_command(label=_("Clear Search History"), command=self.clear_search_history)
         t.add_separator()
         t.add_checkbutton(label=_("HTTP Server"), variable=ctl.http_var, command=ctl.toggle_http)
         t.add_checkbutton(label=_("ETP/FTP Server"), variable=ctl.etp_var, command=ctl.toggle_etp)
@@ -1069,6 +1726,7 @@ class SearchWindow(tk.Toplevel):
 
         h = add_menu(_("Help"))
         h.add_command(label=_("Search Syntax"), command=lambda: SyntaxHelpDialog(self))
+        h.add_command(label=_("Statistics"), command=self.show_statistics)
         h.add_command(label=_("About M-Finder"), command=self.about)
 
         if theme.current != "dark":
@@ -1097,8 +1755,18 @@ class SearchWindow(tk.Toplevel):
         s = self.ctl.settings
         s.font_size = 10 if delta == 0 else max(6, min(32, s.font_size + delta))
         for w in self.ctl.windows:
+            w.entry.configure(font=("Segoe UI", s.font_size))
             w.list.set_font_size(s.font_size)
             w.preview.set_font_size(s.font_size)
+
+    def advanced_search(self) -> None:
+        AdvancedSearchDialog(self)
+
+    def show_run_history(self) -> None:
+        RunHistoryDialog(self)
+
+    def show_statistics(self) -> None:
+        StatisticsDialog(self)
 
     def about(self) -> None:
         messagebox.showinfo(
@@ -1112,6 +1780,7 @@ class SearchWindow(tk.Toplevel):
         OptionsDialog(self)
 
     def on_close(self) -> None:
+        self._remember_sidebar_size()
         self._remember_preview_size()
         self.ctl.close_window(self)
 
@@ -1124,8 +1793,6 @@ class Controller:
 
     def __init__(self, settings: Settings, query_text: str = "", minimized: bool = False, headless: bool = False) -> None:
         self.settings = settings
-        # Headless: no window at start and closing the last one keeps running; the index is served over IPC
-        # to another program (M-Dir), which ends this process with the "quit" request.
         self.headless = headless
         self._minimized = minimized and not headless
         i18n.init(settings.language)
@@ -1216,7 +1883,12 @@ class Controller:
         s = self.settings
         for w in self.windows:
             w.refresh_filters()
+            w.v_altrow.set(s.alternate_row_color)
+            w.v_hl.set(s.highlight_matches)
+            w.v_hide_empty.set(s.hide_empty_search)
+            w.entry.configure(font=("Segoe UI", s.font_size))
             w.list.set_font_size(s.font_size)
+            w.run_search(keep_view=True)
         if s.tray_icon and self.tray is None:
             self._start_tray()
         elif not s.tray_icon and self.tray is not None:
@@ -1228,41 +1900,40 @@ class Controller:
             self.toggle_http(force=True, restart=True)
         if self.etp and self.etp.running:
             self.toggle_etp(force=True, restart=True)
-        self.engine.start_monitors()
 
     def _poll(self) -> None:
         try:
-            try:
-                while True:
-                    msg = self.q.get_nowait()
-                    kind = msg[0]
-                    if kind == "ready":
-                        self._startup_done = True
-                        for w in list(self.windows):
-                            w.run_search()
-                    elif kind == "show":
-                        self.show(msg[1])
-                    elif kind == "tray":
-                        self._tray_event(msg[1])
-                    elif kind == "quit":
-                        self.quit()
-                        return
-            except queue.Empty:
-                pass
-            for w in list(self.windows):
-                w.poll()
-        finally:
-            if not self._quitting:
-                try:
-                    self._poll_id = self.root.after(100 if self._startup_done else 20, self._poll)
-                except tk.TclError:
-                    self._poll_id = None
-            else:
-                self._poll_id = None
+            while True:
+                kind, *rest = self.q.get_nowait()
+                if kind == "ready":
+                    self._startup_done = True
+                    for w in self.windows:
+                        if w.v_sidebar.get():
+                            w.sidebar.refresh_roots(force=True)
+                        w.run_search()
+                elif kind == "show":
+                    self.show_or_open(rest[0])
+                elif kind == "tray":
+                    self._on_tray(rest[0])
+                elif kind == "quit":
+                    self.quit()
+                    return
+        except queue.Empty:
+            pass
+        for w in list(self.windows):
+            w.poll()
+        if not self._quitting:
+            self._poll_id = self.root.after(100, self._poll)
 
-    def _tray_event(self, ev: str) -> None:
-        if ev in ("show", "hotkey"):
-            self.show()
+    def _on_tray(self, ev: str) -> None:
+        if ev == "toggle":
+            if self.windows and any(w.state() != "withdrawn" for w in self.windows):
+                for w in self.windows:
+                    w.withdraw()
+            else:
+                self.show_or_open("")
+        elif ev == "show":
+            self.show_or_open("")
         elif ev == "new":
             self.new_window()
         elif ev == "rebuild":
@@ -1270,19 +1941,16 @@ class Controller:
         elif ev == "exit":
             self.quit()
 
-    # ---- windows -----------------------------------------------------------------
-
     def new_window(self, query_text: str = "") -> SearchWindow:
         w = SearchWindow(self, query_text)
         self.windows.append(w)
-        self.hidden = False
-        if self.engine.index.roots:
+        if self.engine.ready:
             w.run_search()
         return w
 
-    def show(self, query_text: str | None = None) -> None:
+    def show_or_open(self, query_text: str) -> None:
         if not self.windows:
-            self.new_window(query_text or "")
+            self.new_window(query_text)
             return
         w = self.windows[-1]
         w.deiconify()
@@ -1294,13 +1962,12 @@ class Controller:
 
     def close_window(self, win: SearchWindow) -> None:
         s = self.settings
-        s.geometry = win.geometry()
         if len(self.windows) > 1:
             self.windows.remove(win)
             win.destroy()
         elif s.run_in_background and self.tray is not None:
             win.withdraw()
-        elif self.headless:  # the program using the index decides when this process ends
+        elif self.headless:
             self.windows.remove(win)
             win.destroy()
             self.hidden = True
@@ -1314,6 +1981,7 @@ class Controller:
         s = self.settings
         if self.windows:
             last = self.windows[-1]
+            last._remember_sidebar_size()
             last._remember_preview_size()
             s.geometry = last.geometry()
         for w in self.windows:
@@ -1387,6 +2055,7 @@ class Controller:
         self.settings.filters = items
         for w in self.windows:
             w.refresh_filters()
+            w.run_search(keep_view=True)
 
     def _set_server(self, service, var: tk.BooleanVar, title: str, force: bool = False, restart: bool = False) -> None:
         if restart:
@@ -1431,8 +2100,8 @@ def run(
     if os.name == "nt" and settings.single_instance and not new_instance:
         from . import queryipc
 
-        if queryipc.running():  # hand the query to the running instance and leave
-            if headless:  # asked for the index only, and a running instance already serves it
+        if queryipc.running():
+            if headless:
                 return 0
             try:
                 queryipc.request({"op": "show", "query": query_text})

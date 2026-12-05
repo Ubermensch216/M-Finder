@@ -71,8 +71,10 @@ def import_filelist(index: Index, path: str, excludes: Optional[Excludes] = None
     def root_for(first: str) -> tuple[int, int]:
         key = first.lower()
         if key not in roots:
-            roots[key] = index.add_root(first + "\\", "filelist", name=first)
-            nodes[key] = roots[key][1]
+            vol, rid = index.add_root(first + "\\", "filelist", name=first)
+            index.roots[vol]["source"] = path
+            roots[key] = (vol, rid)
+            nodes[key] = rid
         return roots[key]
 
     def ensure_dir(parts: list[str]) -> int:

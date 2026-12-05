@@ -36,7 +36,7 @@ def _ensure_index(engine: Engine, reindex: bool) -> None:
 
 def _ipc_search(args, text: str):
     """Ask a running M-Finder; returns (total, rows) or None when none is running."""
-    if sys.platform != "win32" or args.reindex or args.root or args.filelist or args.no_ipc:
+    if sys.platform != "win32" or args.reindex or args.root or args.filelist or args.no_ipc or args.nodiacritics or args.ignore_punc or args.ignore_ws:
         return None
     from . import queryipc
 
@@ -72,7 +72,10 @@ def cmd_search(args) -> int:
         return 0 if total else 1
     engine = _engine(args)
     _ensure_index(engine, args.reindex)
-    flags = query.Flags(case=args.case, ww=args.whole_word, path=args.match_path, regex=args.regex)
+    flags = query.Flags(
+        case=args.case, ww=args.whole_word, path=args.match_path, regex=args.regex,
+        nodiacritics=args.nodiacritics, nopunc=args.ignore_punc, nows=args.ignore_ws,
+    )
     try:
         ids = engine.search(text, args.sort, not args.descending, flags=flags, filter_name=args.filter)
     except query.QueryError as e:
@@ -238,6 +241,9 @@ def main(argv=None) -> int:
     s.add_argument("-w", "--whole-word", action="store_true")
     s.add_argument("-p", "--match-path", action="store_true")
     s.add_argument("-r", "--regex", action="store_true")
+    s.add_argument("--nodiacritics", action="store_true", help="ignore accents/diacritics")
+    s.add_argument("--ignore-punc", action="store_true", help="ignore punctuation")
+    s.add_argument("--ignore-ws", action="store_true", help="ignore whitespace")
     s.add_argument("-l", "--long", action="store_true", help="show date and size")
     s.add_argument("-f", "--filter", help="named filter, e.g. Picture")
     s.add_argument("--export", metavar="FILE", help="write results to .efu/.csv/.txt")
