@@ -242,48 +242,51 @@ class EverythingBenchmarkTests(unittest.TestCase):
                 self.assertTrue(winshell.clipboard_files([os.path.join(dst, "a.txt")], cut=False))
 
     def test_build_exe_exclusions_do_not_break_pymupdf_or_mfinder(self):
-        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "packaging"))
-        import build_exe
+        """Run in a fresh interpreter: re-importing pymupdf in-process would corrupt it for other tests."""
+        import subprocess
 
-        blocked = set(build_exe.HEAVY) | {"unittest", "pydoc", "setuptools", "pip", "test"}
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        code = """
+import importlib, pkgutil, sys
+sys.path.insert(0, ROOT)
+sys.path.insert(0, ROOT + "/packaging")
+import build_exe
 
-        class Blocker:
-            def find_spec(self, name, path, target=None):
-                for b in blocked:
-                    if name == b or name.startswith(b + "."):
-                        raise ModuleNotFoundError(f"Excluded by build_exe.HEAVY: {name}")
-                return None
+blocked = set(build_exe.HEAVY) | {"unittest", "pydoc", "setuptools", "pip", "test"}
 
-        # Clear cached pymupdf so its top-level imports are re-verified under Blocker
-        saved = {k: v for k, v in sys.modules.items() if k == "pymupdf" or k.startswith("pymupdf.")}
-        for k in list(saved):
-            if not k.endswith(("_mupdf", "_extra")):  # C extensions cannot be unloaded
-                sys.modules.pop(k, None)
-        blocker = Blocker()
-        sys.meta_path.insert(0, blocker)
-        try:
-            import pymupdf
-            import mfinder
 
-            for modinfo in pkgutil.walk_packages(mfinder.__path__, "mfinder."):
-                if not modinfo.name.endswith("__main__"):
-                    importlib.import_module(modinfo.name)
-            doc = pymupdf.open()
-            page = doc.new_page(width=64, height=64)
-            page.insert_text((10, 20), "ok")
-            jpg_bytes = page.get_pixmap().tobytes("jpeg")
-            doc.close()
+class Blocker:
+    def find_spec(self, name, path, target=None):
+        for b in blocked:
+            if name == b or name.startswith(b + "."):
+                raise ModuleNotFoundError("Excluded by build_exe.HEAVY: " + name)
+        return None
 
-            from mfinder.viewers import image
 
-            raster = image._mu_decode(jpg_bytes, "JPEG")
-            self.assertEqual((raster.width, raster.height), (64, 64))
-            ppm = raster.ppm(32, 32)
-            self.assertTrue(ppm.startswith(b"P6"))
-            self.assertGreaterEqual(len(ppm), 32 * 32 * 3)
-        finally:
-            sys.meta_path.remove(blocker)
-            sys.modules.update(saved)
+sys.meta_path.insert(0, Blocker())
+import pymupdf
+import mfinder
+
+for modinfo in pkgutil.walk_packages(mfinder.__path__, "mfinder."):
+    if not modinfo.name.endswith("__main__"):
+        importlib.import_module(modinfo.name)
+doc = pymupdf.open()
+page = doc.new_page(width=64, height=64)
+page.insert_text((10, 20), "ok")
+jpg_bytes = page.get_pixmap().tobytes("jpeg")
+doc.close()
+from mfinder.viewers import image
+
+raster = image._mu_decode(jpg_bytes, "JPEG")
+assert (raster.width, raster.height) == (64, 64), (raster.width, raster.height)
+ppm = raster.ppm(32, 32)
+assert ppm.startswith(b"P6") and len(ppm) >= 32 * 32 * 3
+print("OK")
+""".replace("ROOT", repr(root))
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, cwd=root)
+        self.assertEqual(res.returncode, 0, res.stderr[-1500:])
+        self.assertIn("OK", res.stdout)
+
 
 
 if __name__ == "__main__":
