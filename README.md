@@ -28,6 +28,7 @@
 * **초고속 인덱싱 및 실시간 감시**: NTFS MFT / `$MFT` 직접 파싱으로 고속 인덱싱하고, USN 변경 저널과 `ReadDirectoryChangesW`로 파일 변경을 실시간 반영합니다. 백그라운드 폴더 크기 합산도 지원합니다.
 * **내장 문서 미리보기**: 한글(`.hwp`, `.hwpx`), Word(`.docx`), Excel(`.xlsx`), PDF(`.pdf`), Markdown(`.md`), HTML(`.html`/`.htm` 페이지·코드 뷰 전환), 이미지(자동 맞춤 및 `Ctrl+휠` 확대/축소)를 지원합니다. 선택 사항으로 [`rhwp`](https://github.com/edwardkim/rhwp) CLI 연동 시 HWP/HWPX 정밀 페이지 조판도 사용할 수 있습니다.
 * **부가 기능**: 필터(`All`, 오디오, 문서, 사진 등), 북마크(`Ctrl+D`), 파일 목록(`.efu`/`.csv`/`.txt`) 가져오기·내보내기, 읽기 전용 HTTP/ETP(FTP) 검색 서버를 제공합니다.
+* **파일 관리·보기 기능**: 고급 검색 빌더, 폴더 사이드바, 추가 컬럼(생성/액세스 일자·속성·실행 횟수·경로 길이)과 자동 너비 맞춤, 일치 문자열 강조, 검색·실행 기록, 다중 파일 일괄 이름 바꾸기, 파일 잘라내기/복사(`CF_HDROP`), 속성 창, 인덱스 통계 창을 제공합니다.
 * **M-Dir 연동 (IPC)**: 사용자별 명명된 파이프로 실행 중인 인덱스를 다른 프로그램에 제공합니다. `M-Finder.exe gui --headless`로 창 없이 인덱스와 IPC만 띄울 수 있으며(M-Dir가 이 방식으로 실행), IPC `quit` 요청으로 종료됩니다. 지원 요청: `ping`, `status`(`ready`/`rev` 포함), `search`(페이지 단위, 같은 검색어·인덱스이면 정렬된 결과를 재사용), `filters`, `show`, `quit`.
 
 ---
@@ -76,6 +77,19 @@ M-Finder.exe gui --headless                        # 창 없이 인덱스 + IPC�
 | `"정확한 문구"` | 공백 포함 일치 | `dm:today`, `dm:2026-11` | 수정(`dm:`), 생성(`dc:`), 액세스(`da:`) 날짜 |
 | `*.txt`, `c:\docs\*` | 와일드카드 (`\` 시 경로 포함) | `content:"검색어"` | 파일 본문 텍스트 검색 |
 | `file:`, `folder:`, `empty:` | 파일 / 폴더 / 빈 폴더 | `pic:`, `doc:`, `audio:`, `video:` | 파일 종류 매크로 |
+
+**고급 검색 문법 (Everything 호환 확장)**
+
+| 검색 문법 | 설명 | 검색 문법 | 설명 |
+|---|---|---|---|
+| `dupe:`, `namepartdupe:` | 이름 / 이름(확장자 제외) 중복 | `sizedupe:`, `dmdupe:`, `dcdupe:`, `dadupe:`, `attribdupe:` | 크기·날짜·속성 중복 (`sizedupe:>100` 처럼 조건 가능) |
+| `unique:` | 중복 없는 항목 | `child:*.pdf` | 지정한 하위 항목을 가진 폴더 |
+| `childcount:`, `childfilecount:`, `childfoldercount:` | 하위 항목 개수 | `root:`, `parents:1`, `subfolders:"경로"` | 계층 구조 조건 |
+| `utf8content:`, `utf16content:`, `ansicontent:` | 인코딩 지정 본문 검색 | `runcount:`, `daterun:` | M-Finder에서 실행한 횟수 / 날짜 (실행 기록) |
+| `wfn:`, `prefix:`, `suffix:` | 전체 이름 / 접두 / 접미 일치 | `nodiacritics:`, `ignorepunc:`, `ignorews:` | 악센트·구두점·공백 무시 |
+| `nowildcards:` | 와일드카드 해석 끄기 | 필터의 `macro` 이름 | 사용자 필터를 `이름:` 매크로로 사용 |
+
+CLI 검색에서도 `--nodiacritics`, `--ignore-punc`, `--ignore-ws` 옵션을 사용할 수 있습니다.
 
 ---
 

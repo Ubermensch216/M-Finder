@@ -402,7 +402,7 @@ class GuiSmoke(unittest.TestCase):
                 app.var.set("cat")
                 self.assertTrue(self.pump(ctl, lambda: len(app.list.ids) == 2))
                 # filter combobox + bookmarks
-                app.cb_filter.set("Picture")
+                app.cb_filter.current(app._filter_names.index("Picture"))  # values are localised ("ko"), so select by index
                 app.cb_filter.event_generate("<<ComboboxSelected>>")
                 app.add_bookmark = lambda: None
                 ctl.set_bookmarks([{"name": "docs", "search": "report", "filter": "Document", "case": False, "ww": False, "path": False, "regex": False, "sort": "name", "asc": True}])
@@ -415,7 +415,7 @@ class GuiSmoke(unittest.TestCase):
                 self.assertIs(w2.engine, app.engine)
                 self.assertEqual(len(ctl.windows), 2)
                 # errors surface in the status line
-                app.cb_filter.set("All")
+                app.cb_filter.current(app._filter_names.index("All"))
                 app.cb_filter.event_generate("<<ComboboxSelected>>")
                 app.v_regex.set(True)
                 app.apply_flags()
@@ -425,9 +425,14 @@ class GuiSmoke(unittest.TestCase):
                 # combobox popdown focus must not break VirtualList.redraw or kill Controller._poll
                 tk_errors = []
                 ctl.root.report_callback_exception = lambda exc, val, tb: tk_errors.append((exc, val))
-                app.cb_filter.current(3)  # Document
+                # leave the invalid regex behind: re-running it would error out and keep (or empty) the old list
+                app.v_regex.set(False)
+                app.apply_flags()
+                app.var.set("")
+                self.assertTrue(self.pump(ctl, lambda: not app.error))
+                app.cb_filter.current(app._filter_names.index("Document"))
                 app._filter_changed()
-                self.assertTrue(self.pump(ctl, lambda: len(app.list.ids) > 0))
+                self.assertTrue(self.pump(ctl, lambda: not app.error and len(app.list.ids) > 0))
                 ctl.root.tk.call("ttk::combobox::Post", str(app.cb_filter))
                 app.var.set("report")
                 self.assertTrue(self.pump(ctl, lambda: sorted(ctl.engine.index.names[i] for i in app.list.ids) == ["Report Final.docx", "report draft.txt"]))
