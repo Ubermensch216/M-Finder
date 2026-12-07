@@ -34,6 +34,23 @@ class Image:
 
 
 @dataclass
+class TocItem:
+    level: int
+    slug: str
+    text: str
+
+
+@dataclass
+class CodeHeader:
+    lang: str
+    code: str
+    bg: str = ""
+    fg: str = ""
+    border: str = ""
+    copied_fg: str = ""
+
+
+@dataclass
 class Para:
     runs: list = field(default_factory=list)  # Run | Image
     align: str = "left"  # left | center | right | justify
@@ -44,7 +61,11 @@ class Para:
     line: Optional[float] = None  # line height multiplier
     bg: Optional[str] = None
     rule: bool = False  # horizontal rule / page break
-    bar: Optional[str] = None  # left bar colour (block quotes)
+    bar: Optional[str] = None  # left bar colour (block quotes / alerts)
+    bar_group: Optional[int] = None  # groups consecutive paragraphs inside one left-bar box
+    anchor: Optional[str] = None  # heading / footnote target slug
+    code_header: Optional[CodeHeader] = None  # optional header bar above a code block
+    pad_bg: bool = False  # paint left/right margins with ``bg`` (code / math blocks)
 
     def text(self) -> str:
         return "".join(r.text for r in self.runs if isinstance(r, Run))
@@ -74,6 +95,13 @@ class Doc:
     note: str = ""  # shown above the document (e.g. "truncated")
     base_size: float = 10.0
     font: Optional[str] = None
+    bg: Optional[str] = None
+    fg: Optional[str] = None
+    rule_color: Optional[str] = None
+    grid_color: Optional[str] = None
+    accent_soft: Optional[str] = None
+    toc: list = field(default_factory=list)  # list[TocItem]
+    info: str = ""  # optional short metadata shown in preview header
 
 
 # ---- spreadsheets ---------------------------------------------------------------

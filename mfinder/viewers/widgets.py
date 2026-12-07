@@ -24,9 +24,11 @@ import time
 import tkinter as tk
 from tkinter import ttk
 from tkinter import font as tkfont
+import webbrowser
 
 from . import common as C
 from . import model as M
+from .md_syntax import MD_THEMES, markdown_source_spans
 from .xlsx import col_name as _col_name
 
 _PYMUPDF = ...  # sentinel: loaded lazily on first PDF / image / HWP preview
@@ -172,9 +174,13 @@ class _View:
 
 
 class TextView(_View):
+    MAX_SYNTAX_CHARS = 250_000
+
     def __init__(self, master, pane) -> None:
         super().__init__(master, pane)
         self.size = pane.font_size
+        self._syntax = ""
+        self._dark = False
         self.text = tk.Text(self.frame, wrap="word", state="disabled", relief="flat", borderwidth=0,
                             font=(MONO_FAMILY, self.size), padx=8, pady=4, undo=False)
         sb = ttk.Scrollbar(self.frame, orient="vertical", command=self.text.yview)
@@ -189,10 +195,29 @@ class TextView(_View):
         self.text.bind("<Control-a>", lambda e: (self.text.tag_add("sel", "1.0", "end"), "break")[1])
 
     def apply_theme(self, colors: dict) -> None:
+        self._dark = colors.get("bg", "#ffffff").lower() in ("#1e1e1e", "#16181d")
         self.text.configure(bg=colors["bg"], fg=colors["fg"], insertbackground=colors["fg"],
                             selectbackground=colors["sel"], selectforeground=colors["fg"],
                             inactiveselectbackground=colors["sel_inactive"])
         self.text.tag_configure("note", foreground=colors["dim"])
+        self._configure_syntax_tags()
+
+    def _configure_syntax_tags(self) -> None:
+        pal = MD_THEMES["dark" if self._dark else "light"]
+        sz = max(6, round(self.size * self.zoom))
+        t = self.text
+        t.tag_configure("md_heading", foreground=pal["syn_heading"], font=(MONO_FAMILY, sz, "bold"))
+        t.tag_configure("md_code", foreground=pal["syn_code"])
+        t.tag_configure("md_quote", foreground=pal["syn_quote"])
+        t.tag_configure("md_keyword", foreground=pal["syn_keyword"], font=(MONO_FAMILY, sz, "bold"))
+        t.tag_configure("md_link", foreground=pal["link"], underline=True)
+        t.tag_configure("md_url", foreground=pal["syn_url"])
+        t.tag_configure("md_bold", font=(MONO_FAMILY, sz, "bold"))
+        t.tag_configure("md_strike", foreground=pal["fg_muted"], overstrike=True)
+        t.tag_configure("md_list", foreground=pal["accent"], font=(MONO_FAMILY, sz, "bold"))
+        t.tag_configure("md_meta", foreground=pal["fg_faint"])
+        t.tag_raise("hit")
+        t.tag_raise("cur")
 
     def set_font_size(self, size: int) -> None:
         self.size = size
@@ -200,13 +225,39 @@ class TextView(_View):
 
     def apply_zoom(self) -> None:
         self.text.configure(font=(MONO_FAMILY, max(6, round(self.size * self.zoom))))
+        self._configure_syntax_tags()
 
-    def show(self, model) -> None:
+    def _apply_markdown_syntax(self, text: str) -> None:
+        if len(text) > self.MAX_SYNTAX_CHARS:
+            return
+        self._configure_syntax_tags()
+        starts = [0]
+        idx = 0
+        while True:
+            i = text.find("\n", idx)
+            if i < 0:
+                break
+            starts.append(i + 1)
+            idx = i + 1
+        t = self.text
+        for tag, a, b in markdown_source_spans(text):
+            if a >= b:
+                continue
+            la = bisect.bisect_right(starts, a) - 1
+            lb = bisect.bisect_right(starts, b) - 1
+            t.tag_add(tag, f"{la + 1}.{a - starts[la]}", f"{lb + 1}.{b - starts[lb]}")
+        t.tag_raise("hit")
+        t.tag_raise("cur")
+
+    def show(self, model, syntax: str = "") -> None:
         text, truncated = model
+        self._syntax = syntax
         t = self.text
         t.configure(state="normal")
         t.delete("1.0", "end")
         t.insert("1.0", text)
+        if syntax == "markdown":
+            self._apply_markdown_syntax(text)
         if truncated:
             t.insert("end", "\n\n... (truncated)", "note")
         t.configure(state="disabled")
@@ -222,6 +273,8 @@ class TextView(_View):
         t.tag_remove("hit", "1.0", "end")
         t.tag_remove("cur", "1.0", "end")
         self.hits, self.cur = (mark_hits(t, rx) if rx is not None else []), -1
+        t.tag_raise("hit")
+        t.tag_raise("cur")
         return len(self.hits)
 
     def goto(self, i: int) -> None:
@@ -305,15 +358,26 @@ class _Painter:
         return total
 
     def run_tag(self, w: tk.Text, run: M.Run) -> str:
+        fg = run.color or self.o.ink
         key = (str(w), self.family(run), self.px((run.size or self.o.base) * (0.72 if run.sup else 1.0)), run.bold,
-               run.italic, run.underline, run.strike, run.color, run.bg, run.sup)
+               run.italic, run.underline, run.strike, fg, run.bg, run.sup)
         name = self.tags.get(key)
         if name is None:
             name = self.tags[key] = f"r{len(self.tags)}"
             f = self.font_for(run)
-            w.tag_configure(name, font=f, foreground=run.color or INK, background=run.bg or "",
+            w.tag_configure(name, font=f, foreground=fg, background=run.bg or "",
                             underline=run.underline, overstrike=run.strike,
                             offset=int(f.metrics("linespace") * 0.35) * run.sup if run.sup else 0)
+        return name
+
+    def link_tag(self, w: tk.Text, href: str) -> str:
+        key = ("link", str(w), href)
+        name = self.tags.get(key)
+        if name is None:
+            name = self.tags[key] = f"lnk{len(self.tags)}"
+            w.tag_bind(name, "<Enter>", lambda e, w=w: w.configure(cursor="hand2"))
+            w.tag_bind(name, "<Leave>", lambda e, w=w: w.configure(cursor="arrow"))
+            w.tag_bind(name, "<Button-1>", lambda e, u=href: self.o.open_link(u))
         return name
 
     def para_metrics(self, p: M.Para) -> tuple:
@@ -329,12 +393,22 @@ class _Painter:
     def para_tag(self, w: tk.Text, p: M.Para) -> str:
         lm1, lm2, sp1, sp3, sp2 = self.para_metrics(p)
         bg = p.bg or ("#f6f8fa" if p.bar else "")
-        key = (str(w), p.align, lm1, lm2, sp1, sp3, sp2, bg)
+        key = (str(w), p.align, lm1, lm2, sp1, sp3, sp2, bg, bool(p.pad_bg))
         name = self.tags.get(key)
         if name is None:
             name = self.tags[key] = f"p{len(self.tags)}"
-            w.tag_configure(name, justify={"center": "center", "right": "right"}.get(p.align, "left"),
-                            lmargin1=lm1, lmargin2=lm2, spacing1=sp1, spacing2=sp2, spacing3=sp3, background=bg)
+            kw = dict(
+                justify={"center": "center", "right": "right"}.get(p.align, "left"),
+                lmargin1=lm1, lmargin2=lm2, spacing1=sp1, spacing2=sp2, spacing3=sp3, background=bg,
+            )
+            if p.pad_bg and bg:
+                kw["rmargin"] = max(6, lm2)
+                try:
+                    w.tag_configure(name, lmargincolor=bg, rmargincolor=bg, **kw)
+                except tk.TclError:
+                    w.tag_configure(name, **kw)
+            else:
+                w.tag_configure(name, **kw)
             w.tag_lower(name)
         return name
 
@@ -408,19 +482,124 @@ class _Painter:
 
     def iter_fill(self, w: tk.Text, blocks: list, avail: int):
         """Draw block by block, yielding in between so the UI can stay responsive."""
-        for b in blocks:
+        i, n = 0, len(blocks)
+        is_main = w is self.o.text
+        while i < n:
+            b = blocks[i]
             if isinstance(b, M.Table):
                 self.table(w, b, avail)
+                i += 1
+            elif is_main and isinstance(b, M.Para) and b.bar and not b.rule and self.o.cell_budget > 0:
+                group = [b]
+                i += 1
+                while i < n and isinstance(blocks[i], M.Para) and not blocks[i].rule:
+                    nxt = blocks[i]
+                    same = (
+                        nxt.bar == b.bar
+                        and (b.bar_group is None or nxt.bar_group == b.bar_group)
+                    )
+                    if not same:
+                        break
+                    group.append(nxt)
+                    i += 1
+                self.callout(w, group, avail)
             else:
                 self.para(w, b, avail)
+                i += 1
             yield
+
+    def _code_header(self, w: tk.Text, hdr: M.CodeHeader, avail: int) -> None:
+        border = hdr.border or self.o.grid_color
+        bg = hdr.bg or self.o.paper
+        fg = hdr.fg or self.o.ink
+        copied_fg = hdr.copied_fg or "#1f883d"
+        outer = tk.Frame(w, bg=border, width=max(120, avail - 4), height=26)
+        outer.pack_propagate(False)
+        inner = tk.Frame(outer, bg=bg)
+        inner.pack(fill="both", expand=True, padx=1, pady=(1, 1))
+        lbl = tk.Label(inner, text=hdr.lang, bg=bg, fg=fg, font=(self.default_family, 8), anchor="w")
+        lbl.pack(side="left", padx=10)
+        btn = tk.Label(inner, text="복사", bg=bg, fg=fg, font=(self.default_family, 8), cursor="hand2", padx=8, pady=1)
+        btn.pack(side="right", padx=6)
+
+        def copy_code(_e=None) -> None:
+            try:
+                w.clipboard_clear()
+                w.clipboard_append(hdr.code)
+                btn.configure(text="✓ 복사됨", fg=copied_fg)
+                btn.after(1500, lambda: btn.winfo_exists() and btn.configure(text="복사", fg=fg))
+            except tk.TclError:
+                pass
+
+        btn.bind("<Button-1>", copy_code)
+        btn.bind("<Enter>", lambda _e: btn.configure(fg=self.o.ink))
+        btn.bind("<Leave>", lambda _e: btn.configure(fg=fg if btn.cget("text") == "복사" else copied_fg))
+        for wg in (outer, inner, lbl, btn):
+            wg.bind("<MouseWheel>", lambda e: self.o._wheel(e, self.o.text))
+        self.o.extra_widgets.append(outer)
+        w.window_create("end", window=outer, pady=2)
+        w.insert("end", "\n")
+
+    def callout(self, w: tk.Text, group: list[M.Para], avail: int) -> None:
+        """Render consecutive blockquote / GitHub Alert paragraphs with a crisp 4px left accent bar."""
+        self.o.cell_budget -= 1
+        bar_color = group[0].bar or "#d3d9e2"
+        card_bg = group[0].bg or "#f6f8fa"
+        min_left = min((p.left for p in group), default=0.0)
+        inner_paras = [
+            M.Para(
+                runs=p.runs, align=p.align, left=max(0.0, p.left - min_left), first=p.first,
+                before=p.before, after=p.after if idx < len(group) - 1 else 0.0,
+                line=p.line, bg=None, rule=p.rule, bar=None, anchor=p.anchor,
+            )
+            for idx, p in enumerate(group)
+        ]
+        card_w = max(140, avail - 8)
+        text_w = max(100, card_w - 4 - 24)
+        need_h = sum(self.measure_para(p, text_w) for p in inner_paras) + 14
+
+        outer = tk.Frame(w, bg=card_bg, width=card_w, height=need_h)
+        outer.pack_propagate(False)
+        bar = tk.Frame(outer, bg=bar_color, width=4)
+        bar.pack(side="left", fill="y")
+        t = tk.Text(
+            outer, wrap="word", bd=0, highlightthickness=0, padx=12, pady=6,
+            bg=card_bg, fg=self.o.ink, cursor="arrow", takefocus=0, width=1, height=1,
+            undo=False, insertwidth=0, font=self.font_for(M.Run(size=self.o.base)),
+        )
+        t.pack(side="left", fill="both", expand=True)
+        t.tag_configure("hit", background=HIT_BG, foreground="#000000")
+        t.tag_configure("cur", background=CUR_BG, foreground="#000000")
+        mark = f"tbl{len(self.o.table_marks)}"
+        w.mark_set(mark, "end-1c")
+        w.mark_gravity(mark, "left")
+        self.o.table_marks.append(mark)
+        for p in inner_paras:
+            self.para(t, p, text_w)
+        # Drop trailing empty newline inside the box
+        if t.get("end-2c", "end-1c") == "\n":
+            t.delete("end-2c", "end-1c")
+        t.configure(state="disabled")
+        for wg in (outer, bar, t):
+            wg.bind("<MouseWheel>", lambda e: self.o._wheel(e, self.o.text))
+        t.bind("<Button-1>", lambda e, t=t: t.focus_set())
+        self.o.cell_texts.append((t, mark, outer))
+        w.window_create("end", window=outer, pady=4)
+        w.insert("end", "\n")
 
     def para(self, w: tk.Text, p: M.Para, avail: int) -> None:
         if p.rule:
             self.rule(w, avail)
             return
+        if p.code_header is not None and w is self.o.text:
+            self._code_header(w, p.code_header, avail)
         ptag = self.para_tag(w, p)
         start = w.index("end-1c")
+        if p.anchor and w is self.o.text:
+            amark = f"anc_{len(self.o.anchors)}"
+            w.mark_set(amark, start)
+            w.mark_gravity(amark, "left")
+            self.o.anchors[p.anchor] = amark
         if not p.runs:
             w.insert("end", " ", (self.run_tag(w, M.Run(text=" ")),))
         for r in p.runs:
@@ -431,12 +610,13 @@ class _Painter:
                 else:
                     w.image_create("end", image=photo, padx=2)
             elif r.text:
-                w.insert("end", r.text, (self.run_tag(w, r),))
+                tags = (self.run_tag(w, r), self.link_tag(w, r.link)) if r.link else (self.run_tag(w, r),)
+                w.insert("end", r.text, tags)
         w.insert("end", "\n")
         w.tag_add(ptag, start, "end-1c")
 
     def rule(self, w: tk.Text, avail: int) -> None:
-        fr = tk.Frame(w, height=1, width=max(40, avail - 12), bg="#c8c8c8")
+        fr = tk.Frame(w, height=1, width=max(40, avail - 12), bg=self.o.rule_color)
         w.window_create("end", window=fr, pady=5)
         w.insert("end", "\n")
 
@@ -497,8 +677,10 @@ class _Painter:
             colw = [max(20.0, x * usable / total) for x in colw]
         colw = [int(x) for x in colw]
 
-        tf = tk.Frame(w, bg=GRID if table.border else PAPER, highlightthickness=gap,
-                      highlightbackground=GRID if table.border else PAPER)
+        grid_c = self.o.grid_color
+        paper_c = self.o.paper
+        tf = tk.Frame(w, bg=grid_c if table.border else paper_c, highlightthickness=gap,
+                      highlightbackground=grid_c if table.border else paper_c)
         mark = f"tbl{len(self.o.table_marks)}"
         w.mark_set(mark, "end-1c")
         w.mark_gravity(mark, "left")
@@ -518,12 +700,12 @@ class _Painter:
                 if need > have:
                     heights[r + rs - 1] += need - have
         for cell, r, c, rs, cs, cw, blocks, need in placed:
-            bg = cell.bg or PAPER
+            bg = cell.bg or paper_c
             avail_h = sum(heights[r : r + rs]) + gap * (rs - 1)
             # one Text per cell (no wrapper frame: widget count dominates the rendering time);
             # vertical alignment is done with the Text's internal padding
             pady = 2 if cell.valign == "top" else max(2, (avail_h - need) // (2 if cell.valign == "center" else 1) + 2)
-            t = tk.Text(tf, wrap="word", bd=0, highlightthickness=0, padx=3, pady=pady, bg=bg, fg=INK, cursor="arrow",
+            t = tk.Text(tf, wrap="word", bd=0, highlightthickness=0, padx=5, pady=pady, bg=bg, fg=self.o.ink, cursor="arrow",
                         takefocus=0, width=1, height=1, undo=False, insertwidth=0,
                         font=self.font_for(M.Run(size=self.o.base)))
             t.grid(row=r, column=c, rowspan=rs, columnspan=cs, sticky="nsew",
@@ -549,12 +731,21 @@ class RichView(_View):
         self.doc: M.Doc | None = None
         self.base = 10.0
         self.doc_font = None
+        self.paper = PAPER
+        self.ink = INK
+        self.rule_color = "#c8c8c8"
+        self.grid_color = GRID
+        self.accent_soft = "#e8edfd"
+        self.info = ""
         self.refs: list = []
         self.cell_texts: list = []
+        self.extra_widgets: list = []
         self.table_marks: list = []
+        self.anchors: dict[str, str] = {}
         self.cell_budget = MAX_CELL_WIDGETS
         self._last_w = 0
         self._resize_job = None
+        self._flash_job = None
         self.rendering = False
         self._iter = None
         self._step_job = None
@@ -568,11 +759,57 @@ class RichView(_View):
         sb.pack(side="right", fill="y")
         self.text.tag_configure("hit", background=HIT_BG, foreground="#000000")
         self.text.tag_configure("cur", background=CUR_BG, foreground="#000000")
+        self.text.tag_configure("anchor_flash", background=self.accent_soft)
         self.text.bind("<Button-1>", lambda e: self.text.focus_set())
         self.text.bind("<MouseWheel>", lambda e: self._wheel(e, self.text))
         self.text.bind("<Control-a>", lambda e: (self.text.tag_add("sel", "1.0", "end"), "break")[1])
         self.text.bind("<Configure>", self._configure)
         self.painter: _Painter | None = None
+
+    def open_link(self, href: str) -> None:
+        if not href:
+            return
+        if href.startswith("#"):
+            self.scroll_to_anchor(href[1:])
+            return
+        if re.match(r"^(?:https?:|mailto:)", href, re.I):
+            try:
+                webbrowser.open(href)
+            except Exception:
+                pass
+
+    def scroll_to_anchor(self, slug: str) -> None:
+        mark = self.anchors.get(slug)
+        if not mark:
+            return
+        try:
+            idx = self.text.index(mark)
+        except tk.TclError:
+            return
+        self.text.see(idx)
+        # Try to position near top third of viewport
+        self.text.update_idletasks()
+        bb = self.text.bbox(idx)
+        if bb and bb[1] > 40:
+            self.text.yview_scroll(int(bb[1] - 24), "pixels")
+        # Flash heading briefly (M-md heading-flash)
+        self.text.tag_remove("anchor_flash", "1.0", "end")
+        self.text.tag_configure("anchor_flash", background=self.accent_soft)
+        self.text.tag_add("anchor_flash", idx, f"{idx} lineend")
+        self.text.tag_raise("anchor_flash")
+        if self._flash_job is not None:
+            try:
+                self.frame.after_cancel(self._flash_job)
+            except tk.TclError:
+                pass
+        self._flash_job = self.frame.after(900, self._clear_flash)
+
+    def _clear_flash(self) -> None:
+        self._flash_job = None
+        try:
+            self.text.tag_remove("anchor_flash", "1.0", "end")
+        except tk.TclError:
+            pass
 
     def _configure(self, e) -> None:
         if self.doc is None or abs(e.width - self._last_w) < 50:
@@ -594,6 +831,20 @@ class RichView(_View):
         self.doc = model
         self.base = model.base_size or 10.0
         self.doc_font = model.font
+        self.paper = model.bg or PAPER
+        self.ink = model.fg or INK
+        self.rule_color = model.rule_color or "#c8c8c8"
+        self.grid_color = model.grid_color or GRID
+        self.accent_soft = model.accent_soft or "#e8edfd"
+        self.info = model.info or ""
+        dark = self.paper.lower() not in ("#ffffff", "#fff")
+        self.text.configure(
+            bg=self.paper,
+            fg=self.ink,
+            selectbackground="#264f78" if dark else "#b3d7ff",
+            selectforeground=self.ink,
+            inactiveselectbackground="#37373d" if dark else "#d9e8fb",
+        )
         self.render()
 
     def clear(self) -> None:
@@ -601,8 +852,12 @@ class RichView(_View):
         if self._step_job is not None:
             self.frame.after_cancel(self._step_job)
             self._step_job = None
+        if self._flash_job is not None:
+            self.frame.after_cancel(self._flash_job)
+            self._flash_job = None
         self._iter, self.rendering = None, False
         self.doc = None
+        self.info = ""
         self._reset()
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
@@ -614,7 +869,18 @@ class RichView(_View):
                 cf.destroy()
             except tk.TclError:
                 pass
-        self.cell_texts, self.table_marks, self.refs = [], [], []
+        for wg in self.extra_widgets:
+            try:
+                wg.destroy()
+            except tk.TclError:
+                pass
+        for m in self.anchors.values():
+            try:
+                self.text.mark_unset(m)
+            except tk.TclError:
+                pass
+        self.cell_texts, self.extra_widgets, self.table_marks, self.refs = [], [], [], []
+        self.anchors = {}
         self.cell_budget = MAX_CELL_WIDGETS
         self.hits, self.cur = [], -1
         self.painter = None
@@ -679,6 +945,8 @@ class RichView(_View):
             return 0
         items = []
         for seq, w in enumerate(allw):
+            w.tag_raise("hit")
+            w.tag_raise("cur")
             for i1, i2 in mark_hits(w, rx):
                 line, col = (int(x) for x in i1.split("."))
                 if w is self.text:

@@ -394,6 +394,15 @@ class GuiSmoke(unittest.TestCase):
                     self.assertTrue(ok, (name, type(pv.active).__name__, pv.lbl.cget("text"), pv.msg.cget("text"), pv.path))
                     want = "1 / 2" if name == "sample.hwp" else "1 / 1"  # the HWP sample has a hit in a cell and in the body
                     self.assertTrue(self.pump(ctl, lambda: pv.lbl_hits.cget("text") == want, 8), (name, pv.lbl_hits.cget("text")))
+                    if name == "sample.md":
+                        # Toggle Markdown preview -> source -> preview and verify TOC
+                        self.assertTrue(pv._toc_items)
+                        pv._set_md_mode("source")
+                        self.assertTrue(self.pump(ctl, lambda: type(pv.active).__name__ == "TextView"
+                                                  and "# 프로젝트 안내" in pv.active.text.get("1.0", "end")))
+                        self.assertTrue(self.pump(ctl, lambda: pv.lbl_hits.cget("text") == "1 / 1", 8))
+                        pv._set_md_mode("preview")
+                        self.assertTrue(self.pump(ctl, lambda: type(pv.active).__name__ == "RichView"))
                 app.toggle_preview_key()
                 self.assertFalse(ctl.settings.show_preview)
                 self.assertEqual(len(app.paned.panes()), 1)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import urllib.parse
 import zipfile
 import xml.etree.ElementTree as ET
 from .model import Image, Run
@@ -24,9 +25,20 @@ def style_run(base: Run, **kw) -> Run:
 
 
 def load_local_image(src: str, base_dir: str) -> Image | None:
-    if not src or (re.match(r"^[a-z][a-z0-9+.-]*:", src, re.I) and not re.match(r"^file:", src, re.I)):
+    if not src:
         return None
-    path = src[7:] if src.lower().startswith("file:///") else src
+    raw = src.strip()
+    if raw.startswith("<") and raw.endswith(">"):
+        raw = raw[1:-1].strip()
+    if re.match(r"^[a-z][a-z0-9+.-]*:", raw, re.I) and not re.match(r"^file:", raw, re.I):
+        return None
+    raw = raw.split("#", 1)[0].split("?", 1)[0]
+    if raw.lower().startswith("file:///"):
+        path = urllib.parse.unquote(raw[8:])
+    elif raw.lower().startswith("file://"):
+        path = urllib.parse.unquote(raw[7:])
+    else:
+        path = urllib.parse.unquote(raw)
     path = os.path.normpath(os.path.join(base_dir, path.replace("/", os.sep)))
     try:
         if os.path.getsize(path) > MAX_EMBED_IMAGE:

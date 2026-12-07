@@ -170,6 +170,107 @@ class MarkdownTests(Samples):
             doc = markdown.read(os.path.join(d, "a.md"))
             self.assertEqual(len(images(doc)), 1)
             self.assertIn("[없음]", "".join(p.text() for p in paras(doc)))
+            # Standalone image paragraph is centered (matching M-md)
+            self.assertEqual(paras(doc)[0].align, "center")
+
+    def test_preview_and_source_modes(self):
+        prev_ld = viewers.load(self.path("sample.md"), md_mode="preview")
+        src_ld = viewers.load(self.path("sample.md"), md_mode="source")
+        self.assertEqual((prev_ld.kind, prev_ld.label), ("rich", "Markdown"))
+        self.assertEqual((src_ld.kind, src_ld.label, src_ld.syntax), ("text", "Markdown", "markdown"))
+        self.assertIn("# 프로젝트 안내", src_ld.model[0])
+        self.assertIn("```python", src_ld.model[0])
+        # Additional M-md Markdown extensions (.mdown, .mkd, .mkdn)
+        with tempfile.TemporaryDirectory() as d:
+            for ext in (".mdown", ".mkd", ".mkdn"):
+                p = os.path.join(d, "note" + ext)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("# 제목\n본문")
+                self.assertEqual(viewers.load(p, md_mode="preview").kind, "rich")
+                self.assertEqual(viewers.load(p, md_mode="source").kind, "text")
+
+    def test_front_matter_alerts_toc_and_themes(self):
+        src = (
+            "---\n"
+            "title: M-md 벤치마크\n"
+            "tags: [Markdown, 미리보기]\n"
+            "---\n\n"
+            "# 소개\n\n"
+            "> [!TIP]\n"
+            "> 팁 내용입니다.\n\n"
+            "> [!WARNING]\n"
+            "> 주의 내용입니다.\n\n"
+            "## 소개\n"
+        )
+        doc_light = markdown.parse(src, dark=False)
+        doc_dark = markdown.parse(src, dark=True)
+        # Front matter summary table
+        fm_tbl = tables(doc_light)[0]
+        self.assertEqual(fm_tbl.rows[0][0].blocks[0].text(), "title")
+        self.assertEqual(fm_tbl.rows[0][1].blocks[0].text(), "M-md 벤치마크")
+        self.assertEqual(fm_tbl.rows[1][1].blocks[0].text(), "Markdown, 미리보기")
+        # GitHub alerts with Korean titles and distinct accent bars
+        ps = paras(doc_light)
+        tip_hdr = next(p for p in ps if "팁" in p.text() and p.bar)
+        warn_hdr = next(p for p in ps if "주의" in p.text() and p.bar)
+        self.assertNotEqual(tip_hdr.bar, warn_hdr.bar)
+        self.assertNotEqual(tip_hdr.bar_group, warn_hdr.bar_group)
+        # TOC with deduplicated GitHub-style slugs
+        self.assertEqual([(t.level, t.slug, t.text) for t in doc_light.toc],
+                         [(1, "소개", "소개"), (2, "소개-1", "소개")])
+        self.assertTrue(doc_light.info and "줄" in doc_light.info)
+        # Light vs Dark M-md theme palettes
+        self.assertEqual(doc_light.bg, "#ffffff")
+        self.assertEqual(doc_dark.bg, "#16181d")
+        self.assertNotEqual(doc_light.fg, doc_dark.fg)
+
+    def test_code_syntax_mermaid_math_footnotes_and_inline_ext(self):
+        from mfinder.viewers import md_syntax
+
+        src = (
+            "수식 $E = mc^2$ 과 ==강조==, <kbd>Ctrl+S</kbd>, :rocket:, 각주[^1]\n\n"
+            "$$\n\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}\n$$\n\n"
+            "```typescript\n"
+            "interface Doc { title: string; }\n"
+            "// comment\n"
+            "```\n\n"
+            "```mermaid\n"
+            "flowchart LR\n"
+            '    A["작성"] --> B["미리보기"]\n'
+            "```\n\n"
+            "<details>\n<summary>접기 제목</summary>\n세부 내용\n</details>\n\n"
+            "용어\n: 정의 설명\n\n"
+            "[^1]: 첫 번째 각주 설명\n"
+        )
+        doc = markdown.parse(src, dark=False)
+        ps = paras(doc)
+        first = ps[0].text()
+        self.assertIn("🚀", first)
+        self.assertIn("Ctrl+S", first)
+        self.assertIn("[1]", first)
+        self.assertTrue(any(r.bg == md_syntax.MD_THEMES["light"]["mark_bg"] for r in ps[0].runs if isinstance(r, M.Run)))
+        # Math display block renders Unicode integral / infinity / sqrt / pi
+        math_p = next(p for p in ps if "∫" in p.text())
+        self.assertEqual(math_p.align, "center")
+        self.assertIn("∞", math_p.text())
+        self.assertIn("√", math_p.text())
+        self.assertIn("π", math_p.text())
+        # Code block header with copy payload & syntax colors
+        ts_head = next(p for p in ps if p.code_header and p.code_header.lang == "typescript")
+        self.assertIn("interface Doc", ts_head.code_header.code)
+        self.assertGreater(len(ts_head.runs), 1)
+        mmd_head = next(p for p in ps if p.code_header and "mermaid" in p.code_header.lang)
+        self.assertIn("flowchart LR", mmd_head.code_header.code)
+        # Footnote section generated with anchor
+        fn_p = next(p for p in ps if p.anchor == "fn-1")
+        self.assertIn("첫 번째 각주 설명", fn_p.text())
+        # Details & definition list
+        self.assertTrue(any("접기 제목" in p.text() for p in ps))
+        self.assertTrue(any("정의 설명" in p.text() for p in ps))
+        # Markdown source highlighter spans
+        spans = md_syntax.markdown_source_spans("---\ntitle: a\n---\n# H1\n> [!NOTE]\n`code` [a](https://x)\n")
+        tags = {t for t, _, _ in spans}
+        self.assertTrue({"md_meta", "md_heading", "md_keyword", "md_code", "md_link", "md_url"}.issubset(tags))
 
 
 class XlsxTests(Samples):

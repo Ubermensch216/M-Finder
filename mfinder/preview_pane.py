@@ -10,17 +10,21 @@ import tkinter as tk
 from tkinter import ttk
 from typing import TYPE_CHECKING
 
-from . import preview, viewers
+from . import preview, theme, viewers
 from .i18n import _
 from .theme import COLORS
-from .viewers import rhwp as rhwp_viewer, widgets
+from .viewers import markdown as md_viewer, rhwp as rhwp_viewer, widgets
 
 if TYPE_CHECKING:  # pragma: no cover
     from .gui import SearchWindow
 
+_HTML_EXTS = frozenset({".html", ".htm"})
+_MD_EXTS = md_viewer.MD_EXTS
+_TOGGLE_EXTS = _HTML_EXTS | _MD_EXTS
+
 
 class PreviewPane(tk.Frame):
-    """Header (name, match counter, ◀ ▶, zoom) above the viewer that fits the file type."""
+    """Header (name, match counter, mode toggle, TOC, ◀ ▶, zoom) above the viewer that fits the file type."""
 
     def __init__(self, master, app: "SearchWindow") -> None:
         super().__init__(master, bg=COLORS["window"])
@@ -34,30 +38,46 @@ class PreviewPane(tk.Frame):
         self.loading = False
         self._load_job = None
         self.html_mode = "page"  # "page" | "code"
-        self._html_hover = ""
+        self.md_mode = "preview"  # "preview" | "source"
+        self._mode_hover = ""
+        self._toc_items: list = []
 
         bar = tk.Frame(self, bg=COLORS["header_bg"])
         bar.pack(fill="x")
         self.lbl = tk.Label(bar, text="", anchor="w", bg=COLORS["header_bg"], fg=COLORS["fg"])
         self.lbl.pack(side="left", fill="x", expand=True, padx=6)
-        self.html_mode_bar = tk.Frame(bar, bg=COLORS["header_bg"])
-        self._mode_icons: dict[str, tk.Canvas] = {}
-        for mode in ("code", "page"):
-            cv = tk.Canvas(self.html_mode_bar, width=22, height=20, bg=COLORS["header_bg"],
-                           highlightthickness=0, bd=0, cursor="hand2")
-            cv.pack(side="right", padx=1, pady=1)
-            cv.bind("<Button-1>", lambda e, m=mode: self._set_html_mode(m))
-            cv.bind("<Enter>", lambda e, m=mode: self._hover_html_mode(m))
-            cv.bind("<Leave>", lambda e: self._hover_html_mode(""))
-            self._mode_icons[mode] = cv
-        self._draw_html_icons()
+
+        # Mode toggle bar (Preview / Source) for Markdown and HTML files
+        self.mode_bar = tk.Frame(bar, bg=COLORS["header_bg"])
+        self.html_mode_bar = self.mode_bar  # backward-compatible alias
+        self._mode_btns: dict[str, tk.Label] = {}
+        for mode, label_key in (("source", "Source"), ("preview", "Preview")):
+            lbl = tk.Label(
+                self.mode_bar, text=_(label_key), bg=COLORS["header_bg"], fg=COLORS["dim"],
+                padx=6, pady=1, cursor="hand2", relief="flat", bd=1,
+            )
+            lbl.pack(side="right", padx=1, pady=1)
+            lbl.bind("<Button-1>", lambda e, m=mode: self._set_view_mode(m))
+            lbl.bind("<Enter>", lambda e, m=mode: self._hover_mode(m))
+            lbl.bind("<Leave>", lambda e: self._hover_mode(""))
+            self._mode_btns[mode] = lbl
+        self._draw_mode_buttons()
+
+        # TOC dropdown button (shown for Markdown preview when headings exist)
+        self.toc_btn = tk.Label(
+            bar, text=_("TOC") + " ▾", bg=COLORS["header_bg"], fg=COLORS["fg"],
+            padx=6, pady=1, cursor="hand2", relief="flat", bd=1,
+        )
+        self.toc_btn.bind("<Button-1>", self._show_toc_menu)
+        self.toc_btn.bind("<Enter>", lambda e: self.toc_btn.configure(bg=COLORS["button"]))
+        self.toc_btn.bind("<Leave>", lambda e: self.toc_btn.configure(bg=COLORS["header_bg"]))
+
         self._right_anchor = None
         for text, cmd in (("▶", lambda: self.step(1)), ("◀", lambda: self.step(-1)),
                           ("+", lambda: self.zoom(1)), ("−", lambda: self.zoom(-1))):
             btn = ttk.Button(bar, text=text, width=3, command=cmd)
             btn.pack(side="right", padx=1, pady=1)
-            if self._right_anchor is None:
-                self._right_anchor = btn
+            self._right_anchor = btn
         self.lbl_hits = tk.Label(bar, text="", bg=COLORS["header_bg"], fg=COLORS["dim"])
         self.lbl_hits.pack(side="right", padx=6)
         self.container = tk.Frame(self, bg=COLORS["bg"])
@@ -111,38 +131,79 @@ class PreviewPane(tk.Frame):
         if self.active is not None:
             self.active.zoom_by(d)
 
-    def _draw_html_icons(self) -> None:
-        for mode, cv in self._mode_icons.items():
-            active = mode == self.html_mode
-            hovered = mode == self._html_hover
+    def _current_ext(self) -> str:
+        return os.path.splitext(self.path)[1].lower() if self.path else ""
+
+    def _active_toggle_mode(self) -> str:
+        ext = self._current_ext()
+        if ext in _HTML_EXTS:
+            return "source" if self.html_mode == "code" else "preview"
+        return self.md_mode
+
+    def _draw_mode_buttons(self) -> None:
+        cur = self._active_toggle_mode()
+        for mode, lbl in self._mode_btns.items():
+            active = mode == cur
+            hovered = mode == self._mode_hover
             bg = COLORS["sel"] if active else (COLORS["button"] if hovered else COLORS["header_bg"])
             fg = COLORS["fg"] if active or hovered else COLORS["dim"]
-            cv.configure(bg=bg)
-            cv.delete("all")
-            if mode == "page":
-                # Flat webpage / document icon
-                cv.create_rectangle(4, 3, 18, 17, outline=fg, width=1.4)
-                cv.create_line(4, 7, 18, 7, fill=fg, width=1.2)
-                cv.create_line(7, 10, 15, 10, fill=fg, width=1.2)
-                cv.create_line(7, 13, 13, 13, fill=fg, width=1.2)
-            else:
-                # Flat code </> icon
-                cv.create_line(7, 6, 3, 10, 7, 14, fill=fg, width=1.5, capstyle="round", joinstyle="round")
-                cv.create_line(15, 6, 19, 10, 15, 14, fill=fg, width=1.5, capstyle="round", joinstyle="round")
-                cv.create_line(12, 5, 10, 15, fill=fg, width=1.4, capstyle="round")
+            relief = "solid" if active else "flat"
+            lbl.configure(bg=bg, fg=fg, relief=relief)
 
-    def _hover_html_mode(self, mode: str) -> None:
-        if self._html_hover != mode:
-            self._html_hover = mode
-            self._draw_html_icons()
+    def _hover_mode(self, mode: str) -> None:
+        if self._mode_hover != mode:
+            self._mode_hover = mode
+            self._draw_mode_buttons()
+
+    def _set_view_mode(self, mode: str) -> None:
+        ext = self._current_ext()
+        if ext in _HTML_EXTS:
+            self._set_html_mode("code" if mode == "source" else "page")
+        else:
+            self._set_md_mode(mode)
 
     def _set_html_mode(self, mode: str) -> None:
         if mode == self.html_mode:
             return
         self.html_mode = mode
-        self._draw_html_icons()
+        self._draw_mode_buttons()
         if self.path:
             self.show_file(self.path, force=True)
+
+    def _set_md_mode(self, mode: str) -> None:
+        if mode not in ("preview", "source") or mode == self.md_mode:
+            return
+        self.md_mode = mode
+        self._draw_mode_buttons()
+        if self.path:
+            self.show_file(self.path, force=True)
+
+    def _update_toc_button(self, items: list) -> None:
+        # Match M-md's TOC depth limit (H1..H4)
+        self._toc_items = [it for it in items if getattr(it, "level", 99) <= 4]
+        if self._toc_items and self._current_ext() in _MD_EXTS and self.md_mode == "preview":
+            self.toc_btn.pack(side="right", after=self.mode_bar, padx=(2, 4), pady=1)
+        else:
+            self.toc_btn.pack_forget()
+
+    def _show_toc_menu(self, event=None) -> None:
+        if not self._toc_items or not isinstance(self.active, widgets.RichView):
+            return
+        menu = tk.Menu(self, tearoff=0)
+        min_lvl = min(it.level for it in self._toc_items)
+        for it in self._toc_items:
+            indent = "  " * (it.level - min_lvl)
+            title = it.text if len(it.text) <= 48 else it.text[:47] + "…"
+            menu.add_command(
+                label=f"{indent}{title}",
+                command=lambda slug=it.slug: isinstance(self.active, widgets.RichView) and self.active.scroll_to_anchor(slug),
+            )
+        try:
+            x = self.toc_btn.winfo_rootx()
+            y = self.toc_btn.winfo_rooty() + self.toc_btn.winfo_height()
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
 
     # ---- loading -----------------------------------------------------------------------
 
@@ -152,7 +213,9 @@ class PreviewPane(tk.Frame):
             self._load_job.cancel()
             self._load_job = None
         self.path = ""
-        self.html_mode_bar.pack_forget()
+        self._toc_items = []
+        self.toc_btn.pack_forget()
+        self.mode_bar.pack_forget()
         self.lbl.configure(text="")
         self._message(msg)
 
@@ -166,19 +229,23 @@ class PreviewPane(tk.Frame):
             self._load_job.cancel()
         job = self._load_job = rhwp_viewer.Job()
         self.path = path
-        if os.path.splitext(path)[1].lower() in (".html", ".htm"):
-            self.html_mode_bar.pack(side="right", before=self._right_anchor, padx=(4, 2), pady=1)
-            self._draw_html_icons()
+        self._toc_items = []
+        self.toc_btn.pack_forget()
+        if os.path.splitext(path)[1].lower() in _TOGGLE_EXTS:
+            self.mode_bar.pack(side="right", after=self._right_anchor, padx=(4, 4), pady=1)
+            self._draw_mode_buttons()
         else:
-            self.html_mode_bar.pack_forget()
+            self.mode_bar.pack_forget()
         self.lbl.configure(text=os.path.basename(path))
         self._message(_("Loading..."))
         st = self.app.ctl.settings
         rhwp_viewer.configure(st.rhwp_path, st.rhwp_webfonts, st.rhwp_enabled)
-        mode = self.html_mode
+        h_mode = self.html_mode
+        m_mode = self.md_mode
+        is_dark = theme.current == "dark"
 
         def work() -> None:
-            self.q.put((seq, path, viewers.load(path, html_mode=mode, rhwp_job=job)))
+            self.q.put((seq, path, viewers.load(path, html_mode=h_mode, md_mode=m_mode, rhwp_job=job, dark=is_dark)))
 
         threading.Thread(target=work, daemon=True).start()
         if not self.loading:
@@ -221,7 +288,10 @@ class PreviewPane(tk.Frame):
         try:
             self._activate(view)
             self.update_idletasks()
-            view.show(ld.model)
+            if ld.kind == "text":
+                view.show(ld.model, syntax=ld.syntax)
+            else:
+                view.show(ld.model)
         except ValueError as e:
             self.lbl.configure(text=head)
             self._message(msgs_for(str(e)))
@@ -230,6 +300,7 @@ class PreviewPane(tk.Frame):
             self.lbl.configure(text=head)
             self._message(_("This file could not be read.") + f"\n({type(e).__name__}: {e})")
             return
+        self._update_toc_button(getattr(ld.model, "toc", []) if ld.kind == "rich" else [])
         info = getattr(view, "info", "")
         self.lbl.configure(text=f"{head}  {info}" if info else head)
         self.highlight()
