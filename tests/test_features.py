@@ -437,12 +437,75 @@ class UiSupportTests(unittest.TestCase):
         self.assertEqual(tray.parse_hotkey("Ctrl+Shift+F12"), (6, 0x7B))
         self.assertIsNone(tray.parse_hotkey("f12"))  # a bare key would hijack typing
         self.assertIsNone(tray.parse_hotkey("ctrl+"))
+        from mfinder.gui_dialogs import hotkey_key_token
+        self.assertEqual(hotkey_key_token("??", 0x46), "f")  # Korean IME keycode fallback
+        self.assertEqual(hotkey_key_token("??", 0x78), "f9")
         png = tray.make_icon_png(16)
         self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
         with tempfile.TemporaryDirectory() as d:
             p = tray.ensure_icon_file(d)
             with open(p, "rb") as fh:
                 self.assertEqual(fh.read(4), b"\x00\x00\x01\x00")
+            if sys.platform == "win32":
+                # Verify real Win32 RegisterHotKey, WM_HOTKEY dispatch, and clean stop/restart
+                events = []
+                got = threading.Event()
+                def on_ev(ev):
+                    events.append(ev)
+                    got.set()
+                t1 = tray.Tray("M-Finder-Test", p, [], on_ev, show_icon=False)
+                self.assertTrue(t1.start())
+                try:
+                    self.assertTrue(t1.set_hotkey("ctrl+alt+shift+f12"))
+                    tray._u32.PostMessageW(t1.hwnd, tray.WM_HOTKEY, 1, 0)
+                    self.assertTrue(got.wait(2.0))
+                    self.assertEqual(events, ["hotkey"])
+                    self.assertTrue(t1.set_hotkey(""))
+                finally:
+                    t1.stop()
+                # Starting a second Tray instance after stopping the first must work cleanly
+                t2 = tray.Tray("M-Finder-Test", p, [], on_ev, show_icon=False)
+                self.assertTrue(t2.start())
+                try:
+                    self.assertTrue(t2.set_hotkey("ctrl+alt+shift+f12"))
+                finally:
+                    t2.stop()
+
+    def test_controller_hotkey_toggle_logic(self):
+        from mfinder.gui import Controller
+
+        class FakeWin:
+            def __init__(self):
+                self.withdrawn = False
+                self.iconified = False
+            def withdraw(self):
+                self.withdrawn = True
+            def iconify(self):
+                self.iconified = True
+
+        ctl = Controller.__new__(Controller)
+        ctl.settings = Settings(tray_icon=True, run_in_background=True)
+        ctl.tray = type("T", (), {"show_icon": True})()
+        w = FakeWin()
+        ctl.windows = [w]
+        shown = []
+        ctl.show_or_open = lambda q: shown.append(q)
+        # Background / unfocused window -> hotkey brings it to front
+        ctl._is_foreground = lambda win: False
+        ctl._on_tray("hotkey")
+        self.assertEqual(shown, [""])
+        self.assertFalse(w.withdrawn)
+        # Foreground window with tray + run_in_background -> hotkey hides to tray
+        ctl._is_foreground = lambda win: True
+        ctl._on_tray("hotkey")
+        self.assertTrue(w.withdrawn)
+        # Foreground window without tray icon -> hotkey minimizes instead of vanishing
+        w2 = FakeWin()
+        ctl.windows = [w2]
+        ctl.tray.show_icon = False
+        ctl._on_tray("hotkey")
+        self.assertTrue(w2.iconified)
+        self.assertFalse(w2.withdrawn)
 
     def test_settings_roundtrip_with_new_fields(self):
         with tempfile.TemporaryDirectory() as d:

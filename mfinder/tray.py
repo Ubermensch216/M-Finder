@@ -52,7 +52,10 @@ if sys.platform == "win32":
                                      ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND, wintypes.HMENU,
                                      wintypes.HINSTANCE, wintypes.LPVOID]
     _u32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+    _u32.RegisterClassW.restype = wintypes.ATOM
+    _u32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
     _u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    _u32.PostQuitMessage.argtypes = [ctypes.c_int]
     _u32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
     _u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
     _u32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
@@ -61,11 +64,14 @@ if sys.platform == "win32":
     _u32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
     _u32.TrackPopupMenu.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND, ctypes.c_void_p]
     _u32.DestroyMenu.argtypes = [wintypes.HMENU]
+    _u32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
     _u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    _u32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
     _u32.LoadImageW.restype = wintypes.HANDLE
     _u32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT]
     _u32.DestroyWindow.argtypes = [wintypes.HWND]
     _u32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    _sh.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
     _k32.GetModuleHandleW.restype = wintypes.HMODULE
     _k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 
@@ -145,8 +151,11 @@ class Tray:
     """Runs a hidden window on its own thread. Calls ``on_event(name)`` for
     'show', 'hotkey' or a menu command id (e.g. 'new', 'rebuild', 'exit')."""
 
-    def __init__(self, tooltip: str, icon_path: str, menu_items: list[tuple[str, str]], on_event: Callable[[str], None]) -> None:
+    def __init__(self, tooltip: str, icon_path: str, menu_items: list[tuple[str, str]],
+                 on_event: Callable[[str], None], show_icon: bool = True) -> None:
         self.tooltip, self.icon_path, self.menu_items, self.on_event = tooltip, icon_path, menu_items, on_event
+        self.show_icon = bool(show_icon)
+        self._icon_added = False
         self.hwnd = None
         self._cmds: "queue.Queue[tuple]" = queue.Queue()
         self._ready = threading.Event()
@@ -162,12 +171,25 @@ class Tray:
 
     def set_hotkey(self, spec: str) -> bool:
         """Register (or with '' clear) the global hotkey. Returns False if invalid/taken."""
+        if not self.hwnd:
+            return False
         done = threading.Event()
         res = [True]
         self._cmds.put(("hotkey", spec, res, done))
         _u32.PostMessageW(self.hwnd, WM_APP, 0, 0)
         done.wait(2)
+        self.hotkey_ok = res[0]
         return res[0]
+
+    def set_show_icon(self, show: bool) -> None:
+        """Show or hide the notification-area icon while keeping the message window alive."""
+        if not self.hwnd:
+            self.show_icon = bool(show)
+            return
+        done = threading.Event()
+        self._cmds.put(("icon", bool(show), done))
+        _u32.PostMessageW(self.hwnd, WM_APP, 0, 0)
+        done.wait(2)
 
     def stop(self) -> None:
         if self.hwnd:
@@ -207,13 +229,16 @@ class Tray:
                     self._menu()
                 return 0
             if msg == WM_HOTKEY:
+                # Preserve Windows' temporary foreground activation grant for the Tk UI thread.
+                _u32.AllowSetForegroundWindow(os.getpid())
                 self.on_event("hotkey")
                 return 0
             if msg == WM_APP:
                 self._drain(hwnd)
                 return 0
             if self._taskbar_msg and msg == self._taskbar_msg:  # Explorer restarted
-                _sh.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid()))
+                if self.show_icon:
+                    self._icon_added = bool(_sh.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid())))
                 return 0
             if msg == WM_DESTROY:
                 _u32.PostQuitMessage(0)
@@ -235,25 +260,43 @@ class Tray:
                     parsed = parse_hotkey(spec)
                     res[0] = bool(parsed) and bool(_u32.RegisterHotKey(hwnd, 1, parsed[0] | MOD_NOREPEAT, parsed[1]))
                 done.set()
+            elif cmd[0] == "icon":
+                want, done = cmd[1], cmd[2]
+                self.show_icon = want
+                if want and not self._icon_added:
+                    self._icon_added = bool(_sh.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid())))
+                elif not want and self._icon_added:
+                    _sh.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid()))
+                    self._icon_added = False
+                done.set()
             elif cmd[0] == "quit":
                 _u32.UnregisterHotKey(hwnd, 1)
-                _sh.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid()))
+                if self._icon_added:
+                    _sh.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid()))
+                    self._icon_added = False
                 _u32.DestroyWindow(hwnd)
 
     def _run(self) -> None:
         hinst = _k32.GetModuleHandleW(None)
+        cls_name = f"MFinderTrayWindow_{id(self)}"
         self._proc = WNDPROC(self._wndproc)
         cls = WNDCLASSW()
-        cls.lpfnWndProc, cls.hInstance, cls.lpszClassName = self._proc, hinst, "MFinderTrayWindow"
+        cls.lpfnWndProc, cls.hInstance, cls.lpszClassName = self._proc, hinst, cls_name
         _u32.RegisterClassW(ctypes.byref(cls))
-        self.hwnd = _u32.CreateWindowExW(0x80, cls.lpszClassName, "M-Finder", 0, 0, 0, 0, 0, None, None, hinst, None)
+        self.hwnd = _u32.CreateWindowExW(0x80, cls_name, "M-Finder", 0, 0, 0, 0, 0, None, None, hinst, None)
         if not self.hwnd:
+            _u32.UnregisterClassW(cls_name, hinst)
             self._ready.set()
             return
         self._icon = _u32.LoadImageW(None, self.icon_path, 1, 0, 0, 0x10 | 0x40)  # IMAGE_ICON, LR_LOADFROMFILE|LR_DEFAULTSIZE
         self._taskbar_msg = _u32.RegisterWindowMessageW("TaskbarCreated")
-        _sh.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid()))
+        if self.show_icon:
+            self._icon_added = bool(_sh.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid())))
         self._ready.set()
         msg = wintypes.MSG()
-        while _u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            _u32.DispatchMessageW(ctypes.byref(msg))
+        try:
+            while _u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                _u32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            self.hwnd = None
+            _u32.UnregisterClassW(cls_name, hinst)

@@ -46,7 +46,11 @@ def center_on(dlg: tk.Toplevel, parent) -> None:
     dlg.deiconify()
 
 
-_MOD_KEYSYMS = {"Control_L": "ctrl", "Control_R": "ctrl", "Alt_L": "alt", "Alt_R": "alt", "Shift_L": "shift", "Shift_R": "shift"}
+_MOD_KEYSYMS = {
+    "Control_L": "ctrl", "Control_R": "ctrl", "Alt_L": "alt", "Alt_R": "alt",
+    "Shift_L": "shift", "Shift_R": "shift", "Win_L": "win", "Win_R": "win",
+    "Super_L": "win", "Super_R": "win",
+}
 _MOD_ORDER = ("ctrl", "alt", "shift", "win")
 _MOD_STATE = (("ctrl", 0x0004), ("shift", 0x0001), ("alt", 0x20000))  # Tk event.state bits on Windows
 _MOD_TITLE = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "win": "Win"}
@@ -67,14 +71,23 @@ def hotkey_text(spec: str) -> str:
     return " + ".join([_MOD_TITLE[m] for m in mods] + ([key] if key else []))
 
 
-def hotkey_key_token(keysym: str) -> str | None:
-    """Tk keysym -> the key part of a hotkey spec ('f', '5', 'f9', 'space'), None if it cannot be a global hotkey."""
+def hotkey_key_token(keysym: str, keycode: int = 0) -> str | None:
+    """Tk keysym/keycode -> the key part of a hotkey spec ('f', '5', 'f9', 'space'), None if unsupported."""
     if len(keysym) == 1 and keysym.isalnum() and keysym.isascii():
         return keysym.lower()
     if keysym == "space":
         return "space"
     if keysym[:1] in ("F", "f") and keysym[1:].isdigit() and 1 <= int(keysym[1:]) <= 24:
         return keysym.lower()
+    # Windows Korean IME reports keysym="??" for A-Z; fall back to virtual keycode.
+    if 0x41 <= keycode <= 0x5A:
+        return chr(keycode).lower()
+    if 0x30 <= keycode <= 0x39:
+        return chr(keycode)
+    if 0x70 <= keycode <= 0x87:
+        return f"f{keycode - 0x70 + 1}"
+    if keycode == 0x20:
+        return "space"
     return None
 
 
@@ -148,7 +161,7 @@ class HotkeyBox(ttk.Frame):
                 self.pending.append(mod)
             self._refresh()
             return "break"
-        tok = hotkey_key_token(e.keysym)
+        tok = hotkey_key_token(e.keysym, getattr(e, "keycode", 0))
         mods = list(self.pending) + [m for m, bit in _MOD_STATE if e.state & bit and m not in self.pending]
         if tok is None:
             self._refresh(_("This key cannot be used."))

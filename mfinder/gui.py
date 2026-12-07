@@ -1865,12 +1865,18 @@ class Controller:
 
     def _start_tray(self) -> None:
         s = self.settings
-        if not (s.tray_icon or self._minimized) or os.name != "nt":
+        if not (s.tray_icon or self._minimized or s.global_hotkey) or os.name != "nt":
             return
         from .tray import Tray
 
         items = [("show", _("Show M-Finder")), ("new", _("New Search Window")), ("rebuild", _("Rebuild Index")), ("-", ""), ("exit", _("Exit"))]
-        t = Tray("M-Finder", self.icon_path, items, lambda ev: self.q.put(("tray", ev)))
+        t = Tray(
+            "M-Finder",
+            self.icon_path,
+            items,
+            lambda ev: self.q.put(("tray", ev)),
+            show_icon=bool(s.tray_icon or self._minimized),
+        )
         if t.start():
             self.tray = t
             if s.global_hotkey and not t.set_hotkey(s.global_hotkey):
@@ -1889,13 +1895,19 @@ class Controller:
             w.entry.configure(font=("Segoe UI", s.font_size))
             w.list.set_font_size(s.font_size)
             w.run_search(keep_view=True)
-        if s.tray_icon and self.tray is None:
+        need_tray = bool(s.tray_icon or self._minimized or s.global_hotkey)
+        if need_tray and self.tray is None:
             self._start_tray()
-        elif not s.tray_icon and self.tray is not None:
+        elif not need_tray and self.tray is not None:
             self.tray.stop()
             self.tray = None
         elif self.tray is not None:
-            self.tray.set_hotkey(s.global_hotkey)
+            self.tray.set_show_icon(bool(s.tray_icon or self._minimized))
+            if s.global_hotkey:
+                if not self.tray.set_hotkey(s.global_hotkey):
+                    messagebox.showwarning("M-Finder", _("Could not register the global hotkey (invalid or already in use)."))
+            else:
+                self.tray.set_hotkey("")
         if self.http and self.http.running:
             self.toggle_http(force=True, restart=True)
         if self.etp and self.etp.running:
@@ -1925,11 +1937,81 @@ class Controller:
         if not self._quitting:
             self._poll_id = self.root.after(100, self._poll)
 
+    @staticmethod
+    def _win_hwnd(win: SearchWindow) -> int:
+        if os.name != "nt":
+            return 0
+        try:
+            import ctypes
+
+            wid = win.winfo_id()
+            return int(ctypes.windll.user32.GetParent(wid) or wid)
+        except Exception:
+            return 0
+
+    def _is_foreground(self, win: SearchWindow) -> bool:
+        try:
+            if win.state() != "normal":
+                return False
+        except tk.TclError:
+            return False
+        if os.name == "nt":
+            try:
+                import ctypes
+
+                fg = int(ctypes.windll.user32.GetForegroundWindow())
+                hwnd = self._win_hwnd(win)
+                return bool(fg and hwnd and fg == hwnd)
+            except Exception:
+                pass
+        return win.focus_displayof() is not None
+
+    def _bring_to_front(self, win: SearchWindow) -> None:
+        win.deiconify()
+        win.update_idletasks()
+        if os.name == "nt":
+            try:
+                import ctypes
+
+                u32 = ctypes.windll.user32
+                k32 = ctypes.windll.kernel32
+                hwnd = self._win_hwnd(win)
+                if hwnd:
+                    if u32.IsIconic(hwnd):
+                        u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    else:
+                        u32.ShowWindow(hwnd, 5)  # SW_SHOW
+                    fg = u32.GetForegroundWindow()
+                    cur_tid = k32.GetCurrentThreadId()
+                    fg_tid = u32.GetWindowThreadProcessId(fg, None) if fg else 0
+                    attached = bool(fg_tid and fg_tid != cur_tid and u32.AttachThreadInput(fg_tid, cur_tid, True))
+                    try:
+                        u32.BringWindowToTop(hwnd)
+                        u32.SetForegroundWindow(hwnd)
+                    finally:
+                        if attached:
+                            u32.AttachThreadInput(fg_tid, cur_tid, False)
+            except Exception:
+                pass
+        keep_top = bool(win.v_top.get())
+        try:
+            win.attributes("-topmost", True)
+            win.lift()
+            if not keep_top:
+                win.attributes("-topmost", False)
+        except tk.TclError:
+            win.lift()
+        win.focus_force()
+
     def _on_tray(self, ev: str) -> None:
-        if ev == "toggle":
-            if self.windows and any(w.state() != "withdrawn" for w in self.windows):
+        if ev in ("hotkey", "toggle"):
+            if self.windows and any(self._is_foreground(w) for w in self.windows):
+                hide_to_tray = bool(self.settings.run_in_background and self.tray is not None and self.tray.show_icon)
                 for w in self.windows:
-                    w.withdraw()
+                    if hide_to_tray:
+                        w.withdraw()
+                    else:
+                        w.iconify()
             else:
                 self.show_or_open("")
         elif ev == "show":
@@ -1950,12 +2032,12 @@ class Controller:
 
     def show_or_open(self, query_text: str) -> None:
         if not self.windows:
-            self.new_window(query_text)
+            w = self.new_window(query_text)
+            self._bring_to_front(w)
+            w._focus_entry()
             return
         w = self.windows[-1]
-        w.deiconify()
-        w.lift()
-        w.focus_force()
+        self._bring_to_front(w)
         if query_text:
             w.var.set(query_text)
         w._focus_entry()
@@ -1965,7 +2047,7 @@ class Controller:
         if len(self.windows) > 1:
             self.windows.remove(win)
             win.destroy()
-        elif s.run_in_background and self.tray is not None:
+        elif s.run_in_background and self.tray is not None and self.tray.show_icon:
             win.withdraw()
         elif self.headless:
             self.windows.remove(win)
