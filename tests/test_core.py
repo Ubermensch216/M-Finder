@@ -458,6 +458,32 @@ class GuiSmoke(unittest.TestCase):
             finally:
                 ctl.quit()
 
+    def test_minimized_hotkey_opens_populated_window(self):
+        from mfinder.gui import Controller
+
+        with tempfile.TemporaryDirectory() as d:
+            tree = os.path.join(d, "tree")
+            make_tree(tree)
+            os.environ["APPDATA"] = d
+            s = Settings()
+            s.roots, s.use_mft, s.db_path = [tree], False, os.path.join(d, "g.db")
+            s.ipc_enabled, s.single_instance, s.language, s.theme = False, False, "ko", "dark"
+            s.global_hotkey = ""
+            ctl = Controller(s, minimized=True)
+            try:
+                tk_errors = []
+                ctl.root.report_callback_exception = lambda exc, val, tb: tk_errors.append((exc, val))
+                self.assertTrue(self.pump(ctl, lambda: ctl._startup_done))
+                ctl.q.put(("tray", "hotkey"))
+                self.assertTrue(self.pump(ctl, lambda: len(ctl.windows) == 1 and len(ctl.windows[0].list.ids) > 10))
+                self.assertEqual(tk_errors, [])
+                app = ctl.windows[0]
+                app.var.set("cat")
+                self.assertTrue(self.pump(ctl, lambda: len(app.list.ids) == 2))
+                self.assertEqual(tk_errors, [])
+            finally:
+                ctl.quit()
+
 
 if __name__ == "__main__":
     unittest.main()

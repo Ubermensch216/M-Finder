@@ -1915,27 +1915,29 @@ class Controller:
 
     def _poll(self) -> None:
         try:
-            while True:
-                kind, *rest = self.q.get_nowait()
-                if kind == "ready":
-                    self._startup_done = True
-                    for w in self.windows:
-                        if w.v_sidebar.get():
-                            w.sidebar.refresh_roots(force=True)
-                        w.run_search()
-                elif kind == "show":
-                    self.show_or_open(rest[0])
-                elif kind == "tray":
-                    self._on_tray(rest[0])
-                elif kind == "quit":
-                    self.quit()
-                    return
-        except queue.Empty:
-            pass
-        for w in list(self.windows):
-            w.poll()
-        if not self._quitting:
-            self._poll_id = self.root.after(100, self._poll)
+            try:
+                while True:
+                    kind, *rest = self.q.get_nowait()
+                    if kind == "ready":
+                        self._startup_done = True
+                        for w in self.windows:
+                            if w.v_sidebar.get():
+                                w.sidebar.refresh_roots(force=True)
+                            w.run_search()
+                    elif kind == "show":
+                        self.show_or_open(rest[0])
+                    elif kind == "tray":
+                        self._on_tray(rest[0])
+                    elif kind == "quit":
+                        self.quit()
+                        return
+            except queue.Empty:
+                pass
+            for w in list(self.windows):
+                w.poll()
+        finally:
+            if not self._quitting:
+                self._poll_id = self.root.after(100, self._poll)
 
     @staticmethod
     def _win_hwnd(win: SearchWindow) -> int:
@@ -1993,7 +1995,7 @@ class Controller:
                             u32.AttachThreadInput(fg_tid, cur_tid, False)
             except Exception:
                 pass
-        keep_top = bool(win.v_top.get())
+        keep_top = bool(win.v_ontop.get())
         try:
             win.attributes("-topmost", True)
             win.lift()
