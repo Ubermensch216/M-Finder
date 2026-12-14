@@ -36,19 +36,7 @@ if os.name == "nt":
     import ctypes as _ctypes
     from ctypes import wintypes as _wintypes
 
-    _IME_SUBCLASSPROC = _ctypes.WINFUNCTYPE(
-        _ctypes.c_ssize_t, _wintypes.HWND, _wintypes.UINT, _wintypes.WPARAM, _wintypes.LPARAM,
-        _ctypes.c_size_t, _ctypes.c_size_t,
-    )
-    _IME_SUBCLASS_UID = 0x4D4601
     try:
-        _comctl32 = _ctypes.windll.comctl32
-        _comctl32.SetWindowSubclass.argtypes = [_wintypes.HWND, _IME_SUBCLASSPROC, _ctypes.c_size_t, _ctypes.c_size_t]
-        _comctl32.SetWindowSubclass.restype = _wintypes.BOOL
-        _comctl32.RemoveWindowSubclass.argtypes = [_wintypes.HWND, _IME_SUBCLASSPROC, _ctypes.c_size_t]
-        _comctl32.RemoveWindowSubclass.restype = _wintypes.BOOL
-        _comctl32.DefSubclassProc.argtypes = [_wintypes.HWND, _wintypes.UINT, _wintypes.WPARAM, _wintypes.LPARAM]
-        _comctl32.DefSubclassProc.restype = _ctypes.c_ssize_t
         _imm32 = _ctypes.windll.imm32
         _imm32.ImmGetContext.argtypes = [_wintypes.HWND]
         _imm32.ImmGetContext.restype = _wintypes.HANDLE
@@ -59,12 +47,8 @@ if os.name == "nt":
         _imm32.ImmReleaseContext.argtypes = [_wintypes.HWND, _wintypes.HANDLE]
         _imm32.ImmReleaseContext.restype = _wintypes.BOOL
     except Exception:
-        _comctl32 = None
         _imm32 = None
 else:
-    _IME_SUBCLASSPROC = None
-    _IME_SUBCLASS_UID = 0
-    _comctl32 = None
     _imm32 = None
 
 
@@ -819,8 +803,7 @@ class SearchWindow(tk.Toplevel):
         self._last_right_state = None
         self._last_search_text: str | None = None
         self._ime_comp = ""
-        self._ime_hwnd = 0
-        self._ime_proc = None
+        self._ime_sync_pending = False
         self.error = ""
         self.folder_scope: tuple[str, bool] | None = None
         self._nav_stack: list[str] = [query_text] if query_text else [""]
@@ -886,10 +869,12 @@ class SearchWindow(tk.Toplevel):
         self.refresh_filters()
         self.rebuild_bookmark_menu()
 
-        self.var.trace_add("write", lambda *_a: self.schedule_search())
+        self.var.trace_add("write", lambda *_a: self._on_var_write())
         self.entry.bind("<Down>", lambda e: self._focus_list())
         self.entry.bind("<Return>", lambda e: (self._commit_history(), self._focus_list()))
-        self.entry.bind("<FocusOut>", self._on_entry_focus_out)
+        self.entry.bind("<KeyPress>", self._queue_ime_sync, add="+")
+        self.entry.bind("<KeyRelease>", self._queue_ime_sync, add="+")
+        self.entry.bind("<FocusOut>", lambda _e: self._sync_ime(), add="+")
         for seq, fn in (
             ("<Escape>", ctl.quit),
             ("<Control-i>", lambda: self._toggle(self.v_case)),
@@ -928,7 +913,6 @@ class SearchWindow(tk.Toplevel):
         ):
             self.bind(seq, lambda e, f=fn: (f(), "break")[1])
         self.protocol("WM_DELETE_WINDOW", self.on_close)
-        self._install_ime_hook()
         self._set_title()
         self.entry.focus_set()
 
@@ -943,6 +927,60 @@ class SearchWindow(tk.Toplevel):
             return self.focus_get() is self.entry
         except (KeyError, tk.TclError):
             return False
+
+    def _read_ime_comp(self) -> str:
+        """Read the active Win32 IME composition string safely from the Tk main loop."""
+        if _imm32 is None or not self._entry_has_focus():
+            return ""
+        try:
+            hwnd = int(self.winfo_id())
+        except tk.TclError:
+            return ""
+        if not hwnd:
+            return ""
+        try:
+            himc = _imm32.ImmGetContext(hwnd)
+            if not himc:
+                return ""
+            try:
+                sz = _imm32.ImmGetCompositionStringW(himc, 0x0008, None, 0)  # GCS_COMPSTR
+                if sz <= 0:
+                    return ""
+                buf = _ctypes.create_string_buffer(sz)
+                got = _imm32.ImmGetCompositionStringW(himc, 0x0008, buf, sz)
+                if got <= 0:
+                    return ""
+                return buf.raw[:got].decode("utf-16-le", errors="ignore")
+            finally:
+                _imm32.ImmReleaseContext(hwnd, himc)
+        except Exception:
+            return ""
+
+    def _queue_ime_sync(self, _e=None) -> None:
+        if _imm32 is None or self._ime_sync_pending:
+            return
+        self._ime_sync_pending = True
+        try:
+            self.after_idle(self._run_ime_sync)
+        except tk.TclError:
+            self._ime_sync_pending = False
+
+    def _run_ime_sync(self) -> None:
+        self._ime_sync_pending = False
+        self._sync_ime()
+
+    def _sync_ime(self, schedule: bool = True) -> None:
+        if _imm32 is None:
+            return
+        comp = self._read_ime_comp()
+        if comp != self._ime_comp:
+            self._ime_comp = comp
+            if schedule:
+                self.schedule_search()
+
+    def _on_var_write(self) -> None:
+        self._sync_ime(schedule=False)
+        self.schedule_search()
 
     def query_text(self) -> str:
         """Current search text including any active (uncommitted) IME composition."""
@@ -962,118 +1000,22 @@ class SearchWindow(tk.Toplevel):
         except tk.TclError:
             return text
 
-    def _on_entry_focus_out(self, _e=None) -> None:
-        if self._ime_comp:
-            self._ime_comp = ""
-            self.schedule_search()
-
     def _cancel_ime(self) -> None:
         self._ime_comp = ""
-        if _imm32 is None or not self._ime_hwnd:
+        if _imm32 is None:
             return
         try:
-            himc = _imm32.ImmGetContext(self._ime_hwnd)
+            hwnd = int(self.winfo_id())
+            if not hwnd:
+                return
+            himc = _imm32.ImmGetContext(hwnd)
             if himc:
                 try:
                     _imm32.ImmNotifyIME(himc, 0x0015, 0x0004, 0)  # NI_COMPOSITIONSTR, CPS_CANCEL
                 finally:
-                    _imm32.ImmReleaseContext(self._ime_hwnd, himc)
+                    _imm32.ImmReleaseContext(hwnd, himc)
         except Exception:
             pass
-
-    def _install_ime_hook(self) -> None:
-        """Track Win32 IME GCS_COMPSTR so CJK/Hangul search updates live while composing."""
-        if _comctl32 is None or _imm32 is None or _IME_SUBCLASSPROC is None:
-            return
-        try:
-            self.update_idletasks()
-            hwnd = int(self.winfo_id())
-            if not hwnd:
-                return
-
-            WM_NCDESTROY = 0x0082
-            WM_IME_ENDCOMPOSITION = 0x010E
-            WM_IME_COMPOSITION = 0x010F
-            GCS_COMPSTR = 0x0008
-            GCS_RESULTSTR = 0x0800
-
-            def read_comp(h: int) -> str:
-                himc = _imm32.ImmGetContext(h)
-                if not himc:
-                    return ""
-                try:
-                    sz = _imm32.ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0)
-                    if sz <= 0:
-                        return ""
-                    buf = _ctypes.create_string_buffer(sz)
-                    got = _imm32.ImmGetCompositionStringW(himc, GCS_COMPSTR, buf, sz)
-                    if got <= 0:
-                        return ""
-                    return buf.raw[:got].decode("utf-16-le", errors="ignore")
-                finally:
-                    _imm32.ImmReleaseContext(h, himc)
-
-            def wndproc(h, msg, wp, lp, u, _data):
-                if msg == WM_NCDESTROY:
-                    proc_ref = self._ime_proc
-                    self._ime_hwnd = 0
-                    self._ime_proc = None
-                    try:
-                        if proc_ref is not None:
-                            _comctl32.RemoveWindowSubclass(h, proc_ref, u)
-                    except Exception:
-                        pass
-                    return _comctl32.DefSubclassProc(h, msg, wp, lp)
-                changed = False
-                try:
-                    if msg == WM_IME_COMPOSITION:
-                        prev = self._ime_comp
-                        if not self._entry_has_focus():
-                            self._ime_comp = ""
-                        elif lp & GCS_COMPSTR:
-                            self._ime_comp = read_comp(h)
-                        elif lp == 0 or (lp & GCS_RESULTSTR):
-                            self._ime_comp = ""
-                        changed = self._ime_comp != prev
-                    elif msg == WM_IME_ENDCOMPOSITION:
-                        if self._ime_comp:
-                            self._ime_comp = ""
-                            changed = True
-                except Exception:
-                    pass
-                res = _comctl32.DefSubclassProc(h, msg, wp, lp)
-                if changed:
-                    try:
-                        self.schedule_search()
-                    except Exception:
-                        pass
-                return res
-
-            proc = _IME_SUBCLASSPROC(wndproc)
-            if _comctl32.SetWindowSubclass(hwnd, proc, _IME_SUBCLASS_UID, 0):
-                self._ime_hwnd = hwnd
-                self._ime_proc = proc
-        except Exception:
-            self._ime_hwnd = 0
-            self._ime_proc = None
-
-    def _uninstall_ime_hook(self) -> None:
-        if _comctl32 is None or not self._ime_hwnd or self._ime_proc is None:
-            self._ime_hwnd = 0
-            self._ime_proc = None
-            return
-        try:
-            hwnd, proc = self._ime_hwnd, self._ime_proc
-            self._ime_hwnd = 0
-            self._ime_proc = None
-            _comctl32.RemoveWindowSubclass(hwnd, proc, _IME_SUBCLASS_UID)
-        except Exception:
-            self._ime_hwnd = 0
-            self._ime_proc = None
-
-    def destroy(self) -> None:
-        self._uninstall_ime_hook()
-        super().destroy()
 
     # ---- searching & history -----------------------------------------------
 
@@ -1182,6 +1124,7 @@ class SearchWindow(tk.Toplevel):
         threading.Thread(target=work, daemon=True).start()
 
     def poll(self) -> None:
+        self._sync_ime()
         try:
             while True:
                 msg = self.q.get_nowait()
@@ -2265,7 +2208,6 @@ class Controller:
             s.geometry = last.geometry()
         for w in self.windows:
             w.cancel.set()
-            w._uninstall_ime_hook()
             try:
                 w.preview.clear()
             except Exception:

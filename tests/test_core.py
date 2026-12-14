@@ -512,7 +512,8 @@ class GuiSmoke(unittest.TestCase):
                 self.assertTrue(self.pump(ctl, lambda: len(app.list.ids) == 3 and app.title().startswith("사후")))
 
                 # Simulate live Windows IME composition ("결" -> "신" -> "결" -> commit)
-                if os.name == "nt" and app._ime_hwnd:
+                hwnd = int(app.winfo_id()) if os.name == "nt" else 0
+                if os.name == "nt" and hwnd:
                     imm32 = ctypes.windll.imm32
                     imm32.ImmGetContext.argtypes = [wintypes.HWND]
                     imm32.ImmGetContext.restype = wintypes.HANDLE
@@ -530,7 +531,7 @@ class GuiSmoke(unittest.TestCase):
                     CPS_COMPLETE = 0x0001
                     CPS_CANCEL = 0x0004
 
-                    himc = imm32.ImmGetContext(app._ime_hwnd)
+                    himc = imm32.ImmGetContext(hwnd)
                     self.assertTrue(bool(himc))
                     try:
                         # Composing "신" must immediately filter to 0 matches (not stale "사후" results)
@@ -564,7 +565,7 @@ class GuiSmoke(unittest.TestCase):
                         self.assertEqual(len(app.list.ids), 1)
                         self.assertEqual(app.list.sel, {0})
                     finally:
-                        imm32.ImmReleaseContext(app._ime_hwnd, himc)
+                        imm32.ImmReleaseContext(hwnd, himc)
 
                 # Dragging the preview splitter must preserve results and redraw canvas items
                 sx, sy = app.paned.sash_coord(0)
