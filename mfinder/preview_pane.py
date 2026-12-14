@@ -308,7 +308,8 @@ class PreviewPane(tk.Frame):
     # ---- matches ---------------------------------------------------------------------------
 
     def _regex(self):
-        terms = preview.search_terms(self.app.var.get())
+        q = self.app.query_text() if hasattr(self.app, "query_text") else self.app.var.get()
+        terms = preview.search_terms(q)
         if not terms:
             return None, False
         fl = self.app.flags()
@@ -319,7 +320,8 @@ class PreviewPane(tk.Frame):
             return None, True
 
     def pdf_terms(self) -> list[str]:
-        return [] if self.app.flags().regex else preview.search_terms(self.app.var.get())
+        q = self.app.query_text() if hasattr(self.app, "query_text") else self.app.var.get()
+        return [] if self.app.flags().regex else preview.search_terms(q)
 
     def case_sensitive(self) -> bool:
         return bool(self.app.flags().case)

@@ -484,6 +484,99 @@ class GuiSmoke(unittest.TestCase):
             finally:
                 ctl.quit()
 
+    def test_ime_live_composition_and_preview_splitter(self):
+        import ctypes
+        from ctypes import wintypes
+        from mfinder.gui import Controller
+
+        with tempfile.TemporaryDirectory() as d:
+            tree = os.path.join(d, "tree")
+            os.makedirs(tree)
+            for fn in ("사후결재.txt", "사후관리.txt", "사후보고.txt"):
+                with open(os.path.join(tree, fn), "w", encoding="utf-8") as fh:
+                    fh.write(fn)
+            os.environ["APPDATA"] = d
+            s = Settings()
+            s.roots, s.use_mft, s.db_path = [tree], False, os.path.join(d, "g.db")
+            s.ipc_enabled, s.single_instance, s.language, s.theme = False, False, "ko", "light"
+            s.show_preview, s.preview_pos, s.global_hotkey = True, "right", ""
+            ctl = Controller(s)
+            try:
+                tk_errors = []
+                ctl.root.report_callback_exception = lambda exc, val, tb: tk_errors.append((exc, val))
+                self.assertTrue(self.pump(ctl, lambda: ctl._startup_done and len(ctl.windows[0].list.ids) == 3))
+                app = ctl.windows[0]
+                app.entry.focus_force()
+                app.var.set("사후")
+                app.entry.icursor("end")
+                self.assertTrue(self.pump(ctl, lambda: len(app.list.ids) == 3 and app.title().startswith("사후")))
+
+                # Simulate live Windows IME composition ("결" -> "신" -> "결" -> commit)
+                if os.name == "nt" and app._ime_hwnd:
+                    imm32 = ctypes.windll.imm32
+                    imm32.ImmGetContext.argtypes = [wintypes.HWND]
+                    imm32.ImmGetContext.restype = wintypes.HANDLE
+                    imm32.ImmSetCompositionStringW.argtypes = [
+                        wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD
+                    ]
+                    imm32.ImmSetCompositionStringW.restype = wintypes.BOOL
+                    imm32.ImmNotifyIME.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
+                    imm32.ImmNotifyIME.restype = wintypes.BOOL
+                    imm32.ImmReleaseContext.argtypes = [wintypes.HWND, wintypes.HANDLE]
+                    imm32.ImmReleaseContext.restype = wintypes.BOOL
+
+                    SCS_SETSTR = 0x0009
+                    NI_COMPOSITIONSTR = 0x0015
+                    CPS_COMPLETE = 0x0001
+                    CPS_CANCEL = 0x0004
+
+                    himc = imm32.ImmGetContext(app._ime_hwnd)
+                    self.assertTrue(bool(himc))
+                    try:
+                        # Composing "신" must immediately filter to 0 matches (not stale "사후" results)
+                        b_shin = ctypes.create_unicode_buffer("신")
+                        imm32.ImmSetCompositionStringW(himc, SCS_SETSTR, b_shin, 2, None, 0)
+                        self.assertTrue(self.pump(ctl, lambda: app.query_text() == "사후신" and len(app.list.ids) == 0))
+                        self.assertEqual(app.title(), "사후신 - M-Finder")
+
+                        # Canceling composition restores "사후" results
+                        imm32.ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0)
+                        self.assertTrue(self.pump(ctl, lambda: app.query_text() == "사후" and len(app.list.ids) == 3))
+
+                        # Composing "결" immediately filters to "사후결재.txt"
+                        b_gyeol = ctypes.create_unicode_buffer("결")
+                        imm32.ImmSetCompositionStringW(himc, SCS_SETSTR, b_gyeol, 2, None, 0)
+                        self.assertTrue(self.pump(ctl, lambda: app.query_text() == "사후결" and len(app.list.ids) == 1))
+
+                        # Selecting the item + committing IME + resizing the preview splitter must keep results & selection
+                        app.list.sel = {0}
+                        app.list.cursor = app.list.anchor = 0
+                        seq_before = app.seq
+                        imm32.ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0)
+                        ctl.root.update()
+                        self.assertTrue(self.pump(ctl, lambda: app.var.get() == "사후결" and app._ime_comp == ""))
+                        # Give any debounced timer a chance to fire; must NOT re-search or wipe selection
+                        t_end = time.time() + 0.12
+                        while time.time() < t_end:
+                            ctl.root.update()
+                            time.sleep(0.01)
+                        self.assertEqual(app.seq, seq_before)
+                        self.assertEqual(len(app.list.ids), 1)
+                        self.assertEqual(app.list.sel, {0})
+                    finally:
+                        imm32.ImmReleaseContext(app._ime_hwnd, himc)
+
+                # Dragging the preview splitter must preserve results and redraw canvas items
+                sx, sy = app.paned.sash_coord(0)
+                for target in (sx - 150, sx + 120, 130, sx):
+                    app.paned.sash_place(0, target, sy)
+                    ctl.root.update()
+                    self.assertGreater(len(app.list.ids), 0)
+                    self.assertGreater(len(app.list.body.find_all()), 0)
+                self.assertEqual(tk_errors, [])
+            finally:
+                ctl.quit()
+
 
 if __name__ == "__main__":
     unittest.main()

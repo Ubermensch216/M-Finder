@@ -32,6 +32,41 @@ from .preview_pane import PreviewPane
 from .settings import DEFAULT_COLUMNS, DEFAULT_COLUMN_WIDTHS, Settings, app_dir
 from .theme import COLORS
 
+if os.name == "nt":
+    import ctypes as _ctypes
+    from ctypes import wintypes as _wintypes
+
+    _IME_SUBCLASSPROC = _ctypes.WINFUNCTYPE(
+        _ctypes.c_ssize_t, _wintypes.HWND, _wintypes.UINT, _wintypes.WPARAM, _wintypes.LPARAM,
+        _ctypes.c_size_t, _ctypes.c_size_t,
+    )
+    _IME_SUBCLASS_UID = 0x4D4601
+    try:
+        _comctl32 = _ctypes.windll.comctl32
+        _comctl32.SetWindowSubclass.argtypes = [_wintypes.HWND, _IME_SUBCLASSPROC, _ctypes.c_size_t, _ctypes.c_size_t]
+        _comctl32.SetWindowSubclass.restype = _wintypes.BOOL
+        _comctl32.RemoveWindowSubclass.argtypes = [_wintypes.HWND, _IME_SUBCLASSPROC, _ctypes.c_size_t]
+        _comctl32.RemoveWindowSubclass.restype = _wintypes.BOOL
+        _comctl32.DefSubclassProc.argtypes = [_wintypes.HWND, _wintypes.UINT, _wintypes.WPARAM, _wintypes.LPARAM]
+        _comctl32.DefSubclassProc.restype = _ctypes.c_ssize_t
+        _imm32 = _ctypes.windll.imm32
+        _imm32.ImmGetContext.argtypes = [_wintypes.HWND]
+        _imm32.ImmGetContext.restype = _wintypes.HANDLE
+        _imm32.ImmGetCompositionStringW.argtypes = [_wintypes.HANDLE, _wintypes.DWORD, _ctypes.c_void_p, _wintypes.DWORD]
+        _imm32.ImmGetCompositionStringW.restype = _ctypes.c_long
+        _imm32.ImmNotifyIME.argtypes = [_wintypes.HANDLE, _wintypes.DWORD, _wintypes.DWORD, _wintypes.DWORD]
+        _imm32.ImmNotifyIME.restype = _wintypes.BOOL
+        _imm32.ImmReleaseContext.argtypes = [_wintypes.HWND, _wintypes.HANDLE]
+        _imm32.ImmReleaseContext.restype = _wintypes.BOOL
+    except Exception:
+        _comctl32 = None
+        _imm32 = None
+else:
+    _IME_SUBCLASSPROC = None
+    _IME_SUBCLASS_UID = 0
+    _comctl32 = None
+    _imm32 = None
+
 
 ALL_COLS = [
     ("name", "Name", "w"),
@@ -163,8 +198,8 @@ class VirtualList(tk.Frame):
         self._dir_cache_key = (0, -1, 0)
         self._dir_fit_cache: dict[int, str] = {}
 
-        self.header = tk.Canvas(self, height=self.rowh + 2, bg=COLORS["header_bg"], highlightthickness=0)
-        self.body = tk.Canvas(self, bg=COLORS["bg"], highlightthickness=0, takefocus=True)
+        self.header = tk.Canvas(self, width=1, height=self.rowh + 2, bg=COLORS["header_bg"], highlightthickness=0)
+        self.body = tk.Canvas(self, width=1, height=1, bg=COLORS["bg"], highlightthickness=0, takefocus=True)
         self.sb = ttk.Scrollbar(self, orient="vertical", command=self.yview)
         self.header.grid(row=0, column=0, sticky="ew")
         self.body.grid(row=1, column=0, sticky="nsew")
@@ -467,6 +502,12 @@ proc _mf_draw_v2 {c fnt bfnt fg accfg rowh w rows} {
         except (KeyError, tk.TclError):
             focus = False
         rowh = self.rowh
+        page = max(1, h // rowh)
+        max_first = max(0, total - page)
+        if self.first > max_first:
+            self.first = max_first
+        elif self.first < 0:
+            self.first = 0
         nvis = h // rowh + 1
         sel = self.sel
         cursor = self.cursor
@@ -477,7 +518,7 @@ proc _mf_draw_v2 {c fnt bfnt fg accfg rowh w rows} {
         dim_col = COLORS["dim"] if focus else ""
         fg = COLORS["fg"]
         acc_fg = COLORS["accent"]
-        hl_terms = [t.lower() for t in query.highlight_terms(self.app.var.get(), self.app.flags())] if s.highlight_matches else []
+        hl_terms = [t.lower() for t in query.highlight_terms(self.app.query_text(), self.app.flags())] if s.highlight_matches else []
         folder_col, file_col = COLORS["folder"], COLORS["file"]
         folder_label = _("Folder")
         names, parent, attrs, mtime_arr = idx.names, idx.parent, idx.attrs, idx.mtime
@@ -535,7 +576,6 @@ proc _mf_draw_v2 {c fnt bfnt fg accfg rowh w rows} {
         c.tk.call("_mf_draw_v2", c._w, self.font.name, self.bold_font.name, fg, acc_fg, rowh, w, rows)
         if need_meta and not engine.filling:
             self._schedule_visible_meta()
-        page = max(1, h // rowh)
         if total <= page:
             self.sb.set(0, 1)
         else:
@@ -777,6 +817,10 @@ class SearchWindow(tk.Toplevel):
         self.last_index_id = 0
         self.last_run = 0.0
         self._last_right_state = None
+        self._last_search_text: str | None = None
+        self._ime_comp = ""
+        self._ime_hwnd = 0
+        self._ime_proc = None
         self.error = ""
         self.folder_scope: tuple[str, bool] | None = None
         self._nav_stack: list[str] = [query_text] if query_text else [""]
@@ -845,6 +889,7 @@ class SearchWindow(tk.Toplevel):
         self.var.trace_add("write", lambda *_a: self.schedule_search())
         self.entry.bind("<Down>", lambda e: self._focus_list())
         self.entry.bind("<Return>", lambda e: (self._commit_history(), self._focus_list()))
+        self.entry.bind("<FocusOut>", self._on_entry_focus_out)
         for seq, fn in (
             ("<Escape>", ctl.quit),
             ("<Control-i>", lambda: self._toggle(self.v_case)),
@@ -883,12 +928,152 @@ class SearchWindow(tk.Toplevel):
         ):
             self.bind(seq, lambda e, f=fn: (f(), "break")[1])
         self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._install_ime_hook()
         self._set_title()
         self.entry.focus_set()
 
     @property
     def engine(self) -> Engine:
         return self.ctl.engine
+
+    # ---- Windows IME live composition --------------------------------------
+
+    def _entry_has_focus(self) -> bool:
+        try:
+            return self.focus_get() is self.entry
+        except (KeyError, tk.TclError):
+            return False
+
+    def query_text(self) -> str:
+        """Current search text including any active (uncommitted) IME composition."""
+        text = self.var.get()
+        comp = self._ime_comp
+        if not comp:
+            return text
+        if not self._entry_has_focus():
+            return text
+        try:
+            if self.entry.selection_present():
+                a = self.entry.index("sel.first")
+                b = self.entry.index("sel.last")
+                return text[:a] + comp + text[b:]
+            pos = self.entry.index("insert")
+            return text[:pos] + comp + text[pos:]
+        except tk.TclError:
+            return text
+
+    def _on_entry_focus_out(self, _e=None) -> None:
+        if self._ime_comp:
+            self._ime_comp = ""
+            self.schedule_search()
+
+    def _cancel_ime(self) -> None:
+        self._ime_comp = ""
+        if _imm32 is None or not self._ime_hwnd:
+            return
+        try:
+            himc = _imm32.ImmGetContext(self._ime_hwnd)
+            if himc:
+                try:
+                    _imm32.ImmNotifyIME(himc, 0x0015, 0x0004, 0)  # NI_COMPOSITIONSTR, CPS_CANCEL
+                finally:
+                    _imm32.ImmReleaseContext(self._ime_hwnd, himc)
+        except Exception:
+            pass
+
+    def _install_ime_hook(self) -> None:
+        """Track Win32 IME GCS_COMPSTR so CJK/Hangul search updates live while composing."""
+        if _comctl32 is None or _imm32 is None or _IME_SUBCLASSPROC is None:
+            return
+        try:
+            self.update_idletasks()
+            hwnd = int(self.winfo_id())
+            if not hwnd:
+                return
+
+            WM_NCDESTROY = 0x0082
+            WM_IME_ENDCOMPOSITION = 0x010E
+            WM_IME_COMPOSITION = 0x010F
+            GCS_COMPSTR = 0x0008
+            GCS_RESULTSTR = 0x0800
+
+            def read_comp(h: int) -> str:
+                himc = _imm32.ImmGetContext(h)
+                if not himc:
+                    return ""
+                try:
+                    sz = _imm32.ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0)
+                    if sz <= 0:
+                        return ""
+                    buf = _ctypes.create_string_buffer(sz)
+                    got = _imm32.ImmGetCompositionStringW(himc, GCS_COMPSTR, buf, sz)
+                    if got <= 0:
+                        return ""
+                    return buf.raw[:got].decode("utf-16-le", errors="ignore")
+                finally:
+                    _imm32.ImmReleaseContext(h, himc)
+
+            def wndproc(h, msg, wp, lp, u, _data):
+                if msg == WM_NCDESTROY:
+                    proc_ref = self._ime_proc
+                    self._ime_hwnd = 0
+                    self._ime_proc = None
+                    try:
+                        if proc_ref is not None:
+                            _comctl32.RemoveWindowSubclass(h, proc_ref, u)
+                    except Exception:
+                        pass
+                    return _comctl32.DefSubclassProc(h, msg, wp, lp)
+                changed = False
+                try:
+                    if msg == WM_IME_COMPOSITION:
+                        prev = self._ime_comp
+                        if not self._entry_has_focus():
+                            self._ime_comp = ""
+                        elif lp & GCS_COMPSTR:
+                            self._ime_comp = read_comp(h)
+                        elif lp == 0 or (lp & GCS_RESULTSTR):
+                            self._ime_comp = ""
+                        changed = self._ime_comp != prev
+                    elif msg == WM_IME_ENDCOMPOSITION:
+                        if self._ime_comp:
+                            self._ime_comp = ""
+                            changed = True
+                except Exception:
+                    pass
+                res = _comctl32.DefSubclassProc(h, msg, wp, lp)
+                if changed:
+                    try:
+                        self.schedule_search()
+                    except Exception:
+                        pass
+                return res
+
+            proc = _IME_SUBCLASSPROC(wndproc)
+            if _comctl32.SetWindowSubclass(hwnd, proc, _IME_SUBCLASS_UID, 0):
+                self._ime_hwnd = hwnd
+                self._ime_proc = proc
+        except Exception:
+            self._ime_hwnd = 0
+            self._ime_proc = None
+
+    def _uninstall_ime_hook(self) -> None:
+        if _comctl32 is None or not self._ime_hwnd or self._ime_proc is None:
+            self._ime_hwnd = 0
+            self._ime_proc = None
+            return
+        try:
+            hwnd, proc = self._ime_hwnd, self._ime_proc
+            self._ime_hwnd = 0
+            self._ime_proc = None
+            _comctl32.RemoveWindowSubclass(hwnd, proc, _IME_SUBCLASS_UID)
+        except Exception:
+            self._ime_hwnd = 0
+            self._ime_proc = None
+
+    def destroy(self) -> None:
+        self._uninstall_ime_hook()
+        super().destroy()
 
     # ---- searching & history -----------------------------------------------
 
@@ -898,6 +1083,9 @@ class SearchWindow(tk.Toplevel):
     def schedule_search(self) -> None:
         if self._after is not None:
             self.after_cancel(self._after)
+            self._after = None
+        if self.last_rev != -1 and self.query_text() == self._last_search_text:
+            return
         self._after = self.after(30, self.run_search)
         if not self._nav_jumping:
             if self._hist_after is not None:
@@ -906,11 +1094,12 @@ class SearchWindow(tk.Toplevel):
 
     def _commit_history(self) -> None:
         self._hist_after = None
-        q = self.var.get().strip()
+        full = self.query_text()
+        q = full.strip()
         if q:
             self.ctl.settings.push_search_history(q)
-        if not self._nav_jumping and (not self._nav_stack or self._nav_stack[self._nav_pos] != self.var.get()):
-            self._nav_stack = self._nav_stack[: self._nav_pos + 1] + [self.var.get()]
+        if not self._nav_jumping and (not self._nav_stack or self._nav_stack[self._nav_pos] != full):
+            self._nav_stack = self._nav_stack[: self._nav_pos + 1] + [full]
             if len(self._nav_stack) > 60:
                 self._nav_stack = self._nav_stack[-60:]
             self._nav_pos = len(self._nav_stack) - 1
@@ -920,6 +1109,7 @@ class SearchWindow(tk.Toplevel):
         if 0 <= nxt < len(self._nav_stack):
             self._nav_pos = nxt
             self._nav_jumping = True
+            self._cancel_ime()
             try:
                 self.var.set(self._nav_stack[nxt])
             finally:
@@ -961,7 +1151,8 @@ class SearchWindow(tk.Toplevel):
         self.seq += 1
         seq = self.seq
         s = self.ctl.settings
-        text = self.var.get()
+        text = self.query_text()
+        self._last_search_text = text
         flags = self.flags()
         flt = s.current_filter
         fscope = self.folder_scope
@@ -1023,7 +1214,7 @@ class SearchWindow(tk.Toplevel):
             and self.last_rev != -1
         ):
             s = self.ctl.settings
-            if query.sort_needs_meta(s.sort_key) or query.query_needs_meta(self.var.get(), self.flags(), s.custom_macros()) or self.engine.temp_omissions:
+            if query.sort_needs_meta(s.sort_key) or query.query_needs_meta(self.query_text(), self.flags(), s.custom_macros()) or self.engine.temp_omissions:
                 if time.time() - self.last_run > 0.4:
                     self.run_search(keep_view=True)
             else:
@@ -1058,7 +1249,7 @@ class SearchWindow(tk.Toplevel):
         self.lbl_right.configure(text=txt)
 
     def _set_title(self) -> None:
-        t = self.var.get().strip()
+        t = self.query_text().strip()
         self.title(f"{t} - M-Finder" if t else "M-Finder")
 
     def sort_by(self, key: str) -> None:
@@ -1215,17 +1406,18 @@ class SearchWindow(tk.Toplevel):
             return
         f = self.flags()
         self.ctl.set_filters(
-            self.ctl.settings.filters + [{"name": name, "search": self.var.get(), "macro": "", "case": f.case, "ww": f.ww, "path": f.path, "regex": f.regex}]
+            self.ctl.settings.filters + [{"name": name, "search": self.query_text(), "macro": "", "case": f.case, "ww": f.ww, "path": f.path, "regex": f.regex}]
         )
 
     def add_bookmark(self) -> None:
-        name = ask_text(self, _("Add to bookmarks"), _("Bookmark name:"), self.var.get())
+        cur_q = self.query_text()
+        name = ask_text(self, _("Add to bookmarks"), _("Bookmark name:"), cur_q)
         if not name:
             return
         s = self.ctl.settings
         f = self.flags()
         self.ctl.set_bookmarks(s.bookmarks + [{
-            "name": name, "search": self.var.get(), "filter": s.current_filter, "case": f.case, "ww": f.ww,
+            "name": name, "search": cur_q, "filter": s.current_filter, "case": f.case, "ww": f.ww,
             "path": f.path, "regex": f.regex, "sort": s.sort_key, "asc": s.sort_ascending,
         }])
 
@@ -1237,6 +1429,7 @@ class SearchWindow(tk.Toplevel):
         if b.get("filter") and s.find_filter(b["filter"]):
             s.current_filter = b["filter"]
             self.refresh_filters()
+        self._cancel_ime()
         self.var.set(b.get("search", ""))
         self.apply_flags()
 
@@ -1252,9 +1445,10 @@ class SearchWindow(tk.Toplevel):
             m.add_command(label=b["name"], command=lambda b=b: self.apply_bookmark(b))
 
     def quick_dupe_search(self, expr: str, sort_col: str = "name", asc: bool = True) -> None:
-        cur = self.var.get().strip()
+        cur = self.query_text().strip()
         # Strip previous bare dupe tokens so switching duplicate modes is clean
         cleaned = " ".join(w for w in cur.split() if w.lower() not in ("dupe:", "sizedupe:", "dmdupe:", "namepartdupe:", "unique:"))
+        self._cancel_ime()
         self.var.set(f"{cleaned} {expr}".strip())
         self.set_sort(sort_col, asc)
 
@@ -2041,6 +2235,7 @@ class Controller:
         w = self.windows[-1]
         self._bring_to_front(w)
         if query_text:
+            w._cancel_ime()
             w.var.set(query_text)
         w._focus_entry()
 
@@ -2070,6 +2265,7 @@ class Controller:
             s.geometry = last.geometry()
         for w in self.windows:
             w.cancel.set()
+            w._uninstall_ime_hook()
             try:
                 w.preview.clear()
             except Exception:
