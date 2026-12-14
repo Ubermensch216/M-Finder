@@ -307,6 +307,51 @@ class EngineAndHttpTests(unittest.TestCase):
             e2.shutdown()
             self.assertEqual(calls, [s.db_path])
 
+    def test_incremental_narrowing_and_dirty_sorted_search(self):
+        from mfinder.index import FILE_ATTRIBUTE_DIRECTORY
+
+        with tempfile.TemporaryDirectory() as d:
+            tree = os.path.join(d, "tree")
+            make_tree(tree)
+            s = Settings()
+            s.roots, s.use_mft, s.db_path, s.monitor, s.folder_sizes = [tree], False, os.path.join(d, "i.db"), False, False
+            e = Engine(s)
+            try:
+                self.assertTrue(e.rebuild(save=False))
+                idx = e.index
+                self.assertTrue(idx.sorted_by_name)
+
+                # Incremental narrowing: "rep" -> "repo" -> "report" must match fresh searches
+                r1 = e.search("rep", "name", True)
+                self.assertTrue(e.can_narrow_fast("repo", e.flags(), "name", True, "All", None))
+                r2 = e.search("repo", "name", True)
+                r3 = e.search("report", "name", True)
+                e._search_cache = None
+                self.assertEqual(r1, e.search("rep", "name", True))
+                e._search_cache = None
+                self.assertEqual(r2, e.search("repo", "name", True))
+                e._search_cache = None
+                self.assertEqual(r3, e.search("report", "name", True))
+
+                # Mutate sorted index (add, remove, relocate) and verify fast sort matches full sort
+                rid = idx.roots[0]["root_id"]
+                idx.add("aaa_fresh.txt", rid, 0)
+                idx.add("zzz_fresh_dir", rid, FILE_ATTRIBUTE_DIRECTORY)
+                target_rm = idx.num_roots + idx.num_dirs
+                idx.remove(target_rm)
+                target_mv = target_rm + 1
+                idx.relocate(target_mv, "000_renamed.txt", rid)
+                idx.rev += 1
+                for asc in (True, False):
+                    e._search_cache = None
+                    fast = e.search("", "name", asc)
+                    raw = query.search(idx, "")
+                    slow = query.sort_results(idx, raw, "name", asc, in_index_order=False)
+                    self.assertEqual([idx.lower[i] for i in fast], [idx.lower[i] for i in slow])
+                    self.assertEqual([idx.is_dir(i) for i in fast], [idx.is_dir(i) for i in slow])
+            finally:
+                e.shutdown()
+
 
 @unittest.skipUnless(sys.platform == "win32" and os.environ.get("MF_GUI_TEST"), "set MF_GUI_TEST=1 to run the Tk smoke test")
 class GuiSmoke(unittest.TestCase):
@@ -564,6 +609,35 @@ class GuiSmoke(unittest.TestCase):
                         self.assertEqual(app.seq, seq_before)
                         self.assertEqual(len(app.list.ids), 1)
                         self.assertEqual(app.list.sel, {0})
+
+                        # FocusOut to another widget inside same window must commit composing syllable (NOT drop it)
+                        import tkinter as tk
+                        app.entry.focus_force()
+                        app.var.set("사후")
+                        app.entry.icursor("end")
+                        self.assertTrue(self.pump(ctl, lambda: len(app.list.ids) == 3))
+                        b_gwan = ctypes.create_unicode_buffer("관")
+                        imm32.ImmSetCompositionStringW(himc, SCS_SETSTR, b_gwan, 2, None, 0)
+                        self.assertTrue(self.pump(ctl, lambda: app.query_text() == "사후관" and len(app.list.ids) == 1))
+                        app.list.body.focus_set()
+                        ctl.root.update()
+                        self.assertTrue(self.pump(ctl, lambda: app.var.get() == "사후관" and app._ime_comp == ""))
+                        self.assertEqual(len(app.list.ids), 1)
+
+                        # FocusOut to an external window must also preserve the composing syllable
+                        app.entry.focus_force()
+                        app.var.set("사후")
+                        app.entry.icursor("end")
+                        self.assertTrue(self.pump(ctl, lambda: len(app.list.ids) == 3))
+                        b_bo = ctypes.create_unicode_buffer("보")
+                        imm32.ImmSetCompositionStringW(himc, SCS_SETSTR, b_bo, 2, None, 0)
+                        self.assertTrue(self.pump(ctl, lambda: app.query_text() == "사후보" and len(app.list.ids) == 1))
+                        other = tk.Toplevel(ctl.root)
+                        other.geometry("120x80")
+                        other.update()
+                        other.focus_force()
+                        self.assertTrue(self.pump(ctl, lambda: app.var.get() == "사후보"))
+                        other.destroy()
                     finally:
                         imm32.ImmReleaseContext(hwnd, himc)
 

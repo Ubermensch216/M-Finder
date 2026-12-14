@@ -17,11 +17,13 @@ Syntax:
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import math
 import os
 import re
 import threading
+import time
 import unicodedata
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Callable, Optional
@@ -1102,13 +1104,21 @@ def search(
         return None
     trivial = all(nd == ("true",) for nd in rest)
 
-    CH = 32768 if clean_sorted else 8192
+    CH = 16384 if clean_sorted else 8192
     start_idx = num_roots if clean_sorted else 0
     out: list[int] = []
+    yield_gil = cancel is not None and n > 100000
+    chunk_n = 0
     try:
         for start in range(start_idx, n, CH):
             if cancel is not None and cancel.is_set():
                 return None
+            if yield_gil:
+                chunk_n += 1
+                if (chunk_n & 3) == 0:
+                    time.sleep(0)
+                    if cancel.is_set():
+                        return None
             end = min(n, start + CH)
             if clean_sorted:
                 if sub is not None:
@@ -1140,6 +1150,63 @@ def sort_needs_meta(key: str) -> bool:
     return key in ("size", "mtime", "ctime", "atime")
 
 
+def plain_substring_query(text: str, flags: Flags = Flags()) -> Optional[str]:
+    """If ``text`` is a single plain substring query on file names, return the needle else None."""
+    if not text.strip() or ":" in text:
+        return None
+    if flags.ww or flags.path or flags.regex or flags.wfn or flags.start or flags.end or flags.nodiacritics or flags.nopunc or flags.nows:
+        return None
+    try:
+        ast = parse(text, flags)
+    except QueryError:
+        return None
+    if ast[0] != "text":
+        return None
+    term, fl = ast[1], ast[2]
+    if fl != flags:
+        return None
+    if not fl.no_wild and ("*" in term or "?" in term):
+        return None
+    if "\\" in term or "/" in term:
+        return None
+    return term if fl.case else term.lower()
+
+
+def _drop_positions(ids: list[int], start: int, end: int, drop: list[int]) -> list[int]:
+    if not drop:
+        return ids[start:end]
+    drop.sort()
+    out: list[int] = []
+    lo = start
+    for p in drop:
+        if p > lo:
+            out.extend(ids[lo:p])
+        lo = p + 1
+    if lo < end:
+        out.extend(ids[lo:end])
+    return out
+
+
+def _merge_sorted_name(base: list[int], extra: list[int], lower: list[str]) -> list[int]:
+    """Merge a small sorted ``extra`` list into a large sorted ``base`` list by ``lower[i]``."""
+    if not extra:
+        return base
+    if not base:
+        return extra
+    out: list[int] = []
+    lo = 0
+    nb = len(base)
+    for item in extra:
+        pos = bisect.bisect_left(base, lower[item], lo, nb, key=lower.__getitem__)
+        if pos > lo:
+            out.extend(base[lo:pos])
+        out.append(item)
+        lo = pos
+    if lo < nb:
+        out.extend(base[lo:])
+    return out
+
+
 def sort_results(
     index: Index,
     ids: list[int],
@@ -1147,6 +1214,7 @@ def sort_results(
     ascending: bool = True,
     cancel: Optional[threading.Event] = None,
     run_history: Optional["RunHistory"] = None,
+    in_index_order: bool = False,
 ) -> Optional[list[int]]:
     reverse = not ascending
     lower, attrs, parent = index.lower, index.attrs, index.parent
@@ -1157,6 +1225,51 @@ def sort_results(
                     return list(ids)
                 nd = index.num_dirs
                 return ids[:nd][::-1] + ids[nd:][::-1]
+        if in_index_order and index.sorted_by_name and len(index._sorted_dirty) < 4096:
+            sorted_len = index._sorted_len
+            dir_end = index.num_roots + index.num_dirs
+            dirty = index._sorted_dirty
+            tail_start = bisect.bisect_left(ids, sorted_len)
+            split = bisect.bisect_left(ids, dir_end, 0, tail_start)
+            extra = ids[tail_start:] if tail_start < len(ids) else []
+            if dirty:
+                dirty_pos_d = []
+                dirty_pos_f = []
+                for d in dirty:
+                    if d < sorted_len:
+                        p = bisect.bisect_left(ids, d, 0, tail_start)
+                        if p < tail_start and ids[p] == d:
+                            if p < split:
+                                dirty_pos_d.append(p)
+                            else:
+                                dirty_pos_f.append(p)
+                if dirty_pos_d:
+                    extra = list(extra) + [ids[p] for p in dirty_pos_d]
+                    dirs_base = _drop_positions(ids, 0, split, dirty_pos_d)
+                else:
+                    dirs_base = ids[:split]
+                if dirty_pos_f:
+                    extra = list(extra) + [ids[p] for p in dirty_pos_f]
+                    files_base = _drop_positions(ids, split, tail_start, dirty_pos_f)
+                else:
+                    files_base = ids[split:tail_start]
+            else:
+                dirs_base = ids[:split]
+                files_base = ids[split:tail_start]
+            if not extra:
+                if ascending:
+                    return dirs_base + files_base if dirty else list(ids)
+                return dirs_base[::-1] + files_base[::-1]
+            extra_dirs = [i for i in extra if attrs[i] & DIR]
+            extra_files = [i for i in extra if not (attrs[i] & DIR)]
+            extra_dirs.sort(key=lower.__getitem__)
+            extra_files.sort(key=lower.__getitem__)
+            dirs = _merge_sorted_name(dirs_base, extra_dirs, lower)
+            files = _merge_sorted_name(files_base, extra_files, lower)
+            if reverse:
+                dirs.reverse()
+                files.reverse()
+            return dirs + files
         ids = list(ids)
         ids.sort(key=lower.__getitem__, reverse=reverse)
         ids.sort(key=lambda i: 0 if attrs[i] & DIR else 1)

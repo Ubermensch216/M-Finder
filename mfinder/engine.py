@@ -54,6 +54,8 @@ class Engine:
         self.on_status: Optional[Callable[[str], None]] = None
         self.run_history = RunHistory(os.path.join(os.path.dirname(os.path.abspath(settings.database_file)), "run_history.json"))
         self.temp_omissions: set[str] = set()
+        self._omissions_rev = 0
+        self._search_cache: Optional[tuple[tuple, str, list[int]]] = None
 
     # ---- helpers ---------------------------------------------------------
 
@@ -308,11 +310,13 @@ class Engine:
             norm = p.replace("/", "\\").rstrip("\\").lower()
             if norm:
                 self.temp_omissions.add(norm)
+        self._omissions_rev += 1
         self.index.touch_meta()
 
     def clear_omissions(self) -> None:
         if self.temp_omissions:
             self.temp_omissions.clear()
+            self._omissions_rev += 1
             self.index.touch_meta()
 
     def _is_omitted(self, idx: Index, i: int) -> bool:
@@ -323,6 +327,48 @@ class Engine:
             if full.startswith(om + "\\"):
                 return True
         return False
+
+    def _filter_spec(
+        self,
+        filter_name: Optional[str],
+        folder_scope: Optional[tuple[str, bool]],
+    ) -> tuple[str, Optional[query.Flags]]:
+        s = self.settings
+        ftext, fflags = "", None
+        name = s.current_filter if filter_name is None else filter_name
+        f = s.find_filter(name) if name else None
+        if f and f.get("search"):
+            ftext = f["search"]
+            fflags = query.Flags(case=f.get("case", False), ww=f.get("ww", False), path=f.get("path", False), regex=f.get("regex", False))
+        if folder_scope and folder_scope[0]:
+            fp, subf = folder_scope
+            scope_expr = f'subfolders:"{fp}"' if subf else f'parent:"{fp}"'
+            ftext = f"<{ftext}> {scope_expr}" if ftext else scope_expr
+        return ftext, fflags
+
+    def can_narrow_fast(
+        self,
+        text: str,
+        flags: Optional[query.Flags] = None,
+        sort_key: Optional[str] = None,
+        ascending: Optional[bool] = None,
+        filter_name: Optional[str] = None,
+        folder_scope: Optional[tuple[str, bool]] = None,
+    ) -> bool:
+        cache = self._search_cache
+        if cache is None or len(cache[2]) > 100000:
+            return False
+        s = self.settings
+        eff_flags = flags or self.flags()
+        needle = query.plain_substring_query(text, eff_flags)
+        if needle is None or cache[1] not in needle:
+            return False
+        idx = self.index
+        skey = sort_key or s.sort_key
+        asc = s.sort_ascending if ascending is None else ascending
+        ftext, fflags = self._filter_spec(filter_name, folder_scope)
+        key = (id(idx), idx.rev, eff_flags, ftext, fflags, skey, asc, self._omissions_rev, idx.meta_rev if query.sort_needs_meta(skey) else 0)
+        return cache[0] == key
 
     def search(
         self,
@@ -335,26 +381,44 @@ class Engine:
         folder_scope: Optional[tuple[str, bool]] = None,
     ) -> Optional[list[int]]:
         s = self.settings
-        ftext, fflags = "", None
-        name = s.current_filter if filter_name is None else filter_name
-        f = s.find_filter(name) if name else None
-        if f and f.get("search"):
-            ftext = f["search"]
-            fflags = query.Flags(case=f.get("case", False), ww=f.get("ww", False), path=f.get("path", False), regex=f.get("regex", False))
-        if folder_scope and folder_scope[0]:
-            fp, subf = folder_scope
-            scope_expr = f'subfolders:"{fp}"' if subf else f'parent:"{fp}"'
-            ftext = f"<{ftext}> {scope_expr}" if ftext else scope_expr
+        ftext, fflags = self._filter_spec(filter_name, folder_scope)
         idx = self.index
         skey = sort_key or s.sort_key
         asc = s.sort_ascending if ascending is None else ascending
+        eff_flags = flags or self.flags()
         rh = self.run_history if s.run_history_enabled else None
         macros = s.custom_macros()
-        ids = query.search(idx, text, flags or self.flags(), cancel, ftext, fflags, s.content_max_mb << 20, rh, macros)
+        needle = query.plain_substring_query(text, eff_flags)
+        cache_key = (
+            id(idx), idx.rev, eff_flags, ftext, fflags, skey, asc,
+            self._omissions_rev, idx.meta_rev if query.sort_needs_meta(skey) else 0,
+        )
+        cache = self._search_cache
+        if needle is not None and cache is not None and cache[0] == cache_key and cache[1] in needle:
+            prev_ids = cache[2]
+            if needle == cache[1]:
+                return list(prev_ids)
+            arr = idx.names if eff_flags.case else idx.lower
+            out: list[int] = []
+            for start in range(0, len(prev_ids), 32768):
+                if cancel is not None and cancel.is_set():
+                    return None
+                chunk = prev_ids[start : start + 32768]
+                out.extend(i for i in chunk if needle in arr[i])
+            self._search_cache = (cache_key, needle, out)
+            return out
+
+        ids = query.search(idx, text, eff_flags, cancel, ftext, fflags, s.content_max_mb << 20, rh, macros)
         if ids is None:
             return None
         if self.temp_omissions:
             ids = [i for i in ids if not self._is_omitted(idx, i)]
         if skey == "name" and asc and idx.sorted_by_name and idx._sorted_rev == idx.rev and not self.temp_omissions:
-            return ids
-        return query.sort_results(idx, ids, skey, asc, cancel, rh)
+            res = ids
+        else:
+            res = query.sort_results(idx, ids, skey, asc, cancel, rh, in_index_order=True)
+            if res is None:
+                return None
+        if needle is not None:
+            self._search_cache = (cache_key, needle, res)
+        return res

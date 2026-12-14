@@ -59,6 +59,8 @@ class Index:
         self.num_dirs = 0
         self.num_roots = 0
         self._sorted_rev = -1
+        self._sorted_len = 0
+        self._sorted_dirty: set[int] = set()
         self._needs_save = False
         self._name_order: Optional[list[int]] = None
         self._name_order_rev = -1
@@ -163,8 +165,11 @@ class Index:
                 d = self._children.get(self.parent[i])
                 if d and d.get(self.lower[i]) == i:
                     del d[self.lower[i]]
+            new_low = _lower_shared(name)
+            if self.sorted_by_name and i < self._sorted_len and new_low != self.lower[i]:
+                self._sorted_dirty.add(i)
             self.names[i] = name
-            self.lower[i] = _lower_shared(name)
+            self.lower[i] = new_low
             self.parent[i] = parent
             if self._children is not None and parent >= 0:
                 self._children.setdefault(parent, {})[self.lower[i]] = i
@@ -454,6 +459,8 @@ class Index:
             self.num_roots = num_roots
             self.num_dirs = num_dirs
             self._sorted_rev = self.rev
+            self._sorted_len = count
+            self._sorted_dirty = set()
             self._name_order = list(range(num_roots, count))
             self._name_order_rev = self.rev
             self._live_count_cache = count
@@ -603,6 +610,8 @@ class Index:
                 idx.num_roots = int(meta.get("num_roots", sum(1 for r in idx.roots if r.get("root_id", -1) >= 0)))
                 idx.num_dirs = int(meta.get("num_dirs", 0))
                 idx._sorted_rev = idx.rev
+                idx._sorted_len = count
+                idx._sorted_dirty = set()
                 idx._name_order = list(range(idx.num_roots, count))
                 idx._name_order_rev = idx.rev
             else:

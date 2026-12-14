@@ -804,6 +804,7 @@ class SearchWindow(tk.Toplevel):
         self._last_search_text: str | None = None
         self._ime_comp = ""
         self._ime_sync_pending = False
+        self._hl_after = None
         self.error = ""
         self.folder_scope: tuple[str, bool] | None = None
         self._nav_stack: list[str] = [query_text] if query_text else [""]
@@ -871,10 +872,10 @@ class SearchWindow(tk.Toplevel):
 
         self.var.trace_add("write", lambda *_a: self._on_var_write())
         self.entry.bind("<Down>", lambda e: self._focus_list())
-        self.entry.bind("<Return>", lambda e: (self._commit_history(), self._focus_list()))
-        self.entry.bind("<KeyPress>", self._queue_ime_sync, add="+")
+        self.entry.bind("<Return>", lambda e: (self._commit_ime_to_entry(), self._commit_history(), self._focus_list()))
         self.entry.bind("<KeyRelease>", self._queue_ime_sync, add="+")
-        self.entry.bind("<FocusOut>", lambda _e: self._sync_ime(), add="+")
+        self.entry.bind("<FocusOut>", self._on_entry_focus_out, add="+")
+        self.paned.bind("<Button-1>", self._on_paned_click, add="+")
         for seq, fn in (
             ("<Escape>", ctl.quit),
             ("<Control-i>", lambda: self._toggle(self.v_case)),
@@ -928,9 +929,9 @@ class SearchWindow(tk.Toplevel):
         except (KeyError, tk.TclError):
             return False
 
-    def _read_ime_comp(self) -> str:
+    def _read_ime_comp(self, require_focus: bool = True) -> str:
         """Read the active Win32 IME composition string safely from the Tk main loop."""
-        if _imm32 is None or not self._entry_has_focus():
+        if _imm32 is None or (require_focus and not self._entry_has_focus()):
             return ""
         try:
             hwnd = int(self.winfo_id())
@@ -955,6 +956,56 @@ class SearchWindow(tk.Toplevel):
                 _imm32.ImmReleaseContext(hwnd, himc)
         except Exception:
             return ""
+
+    def _insert_into_entry(self, text: str) -> None:
+        if not text:
+            return
+        try:
+            if self.entry.selection_present():
+                self.entry.delete("sel.first", "sel.last")
+            self.entry.insert("insert", text)
+        except tk.TclError:
+            pass
+
+    def _commit_ime_to_entry(self) -> None:
+        """Finalize any uncommitted IME syllable directly into the search entry."""
+        if _imm32 is None:
+            return
+        live = self._read_ime_comp(require_focus=False)
+        if live:
+            self._cancel_ime()
+            self._insert_into_entry(live)
+
+    def _on_paned_click(self, _e=None) -> None:
+        if self._entry_has_focus():
+            self._commit_ime_to_entry()
+
+    def _on_entry_focus_out(self, _e=None) -> None:
+        if _imm32 is None:
+            return
+        live = self._read_ime_comp(require_focus=False)
+        if live:
+            self._cancel_ime()
+            self._insert_into_entry(live)
+            return
+        saved = self._ime_comp
+        if saved:
+            self._ime_comp = ""
+            var_before = self.var.get()
+
+            def _recover() -> None:
+                try:
+                    if not self.winfo_exists():
+                        return
+                    if self.var.get() == var_before:
+                        self._insert_into_entry(saved)
+                except tk.TclError:
+                    pass
+
+            try:
+                self.after_idle(_recover)
+            except tk.TclError:
+                pass
 
     def _queue_ime_sync(self, _e=None) -> None:
         if _imm32 is None or self._ime_sync_pending:
@@ -1026,9 +1077,17 @@ class SearchWindow(tk.Toplevel):
         if self._after is not None:
             self.after_cancel(self._after)
             self._after = None
-        if self.last_rev != -1 and self.query_text() == self._last_search_text:
+        cur = self.query_text()
+        if self.last_rev != -1 and cur == self._last_search_text:
             return
-        self._after = self.after(30, self.run_search)
+        s = self.ctl.settings
+        if len(self.engine.index) > 100000 and not self.engine.can_narrow_fast(
+            cur, self.flags(), s.sort_key, s.sort_ascending, s.current_filter, self.folder_scope
+        ):
+            delay = 120
+        else:
+            delay = 30
+        self._after = self.after(delay, self.run_search)
         if not self._nav_jumping:
             if self._hist_after is not None:
                 self.after_cancel(self._hist_after)
@@ -1103,7 +1162,7 @@ class SearchWindow(tk.Toplevel):
         rev = self.engine.index.rev
         meta_rev = self.engine.index.meta_rev
         self._set_title()
-        self.preview.highlight()
+        self._schedule_preview_highlight()
 
         if s.hide_empty_search and not text.strip() and flt == "All" and fscope is None:
             self.error = ""
@@ -1869,11 +1928,23 @@ class SearchWindow(tk.Toplevel):
         if theme.current != "dark":
             self.config(menu=native_mb)
 
+    def _schedule_preview_highlight(self) -> None:
+        if self.preview.active is None or not self.preview.path:
+            return
+        if self._hl_after is not None:
+            self.after_cancel(self._hl_after)
+        self._hl_after = self.after(120, self._run_preview_highlight)
+
+    def _run_preview_highlight(self) -> None:
+        self._hl_after = None
+        self.preview.highlight()
+
     def _focus_entry(self) -> None:
         self.entry.focus_set()
         self.entry.selection_range(0, "end")
 
     def _focus_list(self) -> None:
+        self._commit_ime_to_entry()
         self.list.body.focus_set()
         if self.list.ids and not self.list.sel:
             self.list.sel = {0}
